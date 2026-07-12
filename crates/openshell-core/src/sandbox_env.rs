@@ -598,6 +598,12 @@ pub const OTLP_RELAY_ADDR: &str = "192.0.0.8:4318";
 /// [`OTLP_RELAY_ADDR`] as the URL injected through
 /// [`OTEL_EXPORTER_OTLP_ENDPOINT`].
 pub const OTLP_RELAY_ENDPOINT: &str = "http://192.0.0.8:4318";
+/// When set to `"1"`, skip the recursive `/sandbox` chown in
+/// `prepare_filesystem`.
+///
+/// Used by KubeVirt / NemoClaw guests that seal trust anchors under
+/// root-owned paths (for example `root:sandbox` Hermes config dirs).
+pub const PRESERVE_SANDBOX_OWNERSHIP: &str = "OPENSHELL_PRESERVE_SANDBOX_OWNERSHIP";
 
 // The corporate upstream-proxy configuration deliberately has no reserved
 // environment variables: it travels on the supervisor's argv

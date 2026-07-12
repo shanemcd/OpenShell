@@ -1090,6 +1090,9 @@ for peer identity policies, multi-node registrations, and authorization.
 | server.workspaceStorageClass | string | `""` | Kubernetes StorageClass for the workspace PVC in sandbox pods. Empty (default) = omit storageClassName, using the cluster's default StorageClass. Set this on clusters with no default StorageClass, otherwise the workspace PVC stays Pending and the sandbox never starts. |
 | service.annotations | object | `{}` | Annotations for the gateway Service, such as cloud load balancer settings. |
 | service.appProtocol | string | `"grpc"` | appProtocol on the gateway, peer, and per-replica Service API ports. Gateway API implementations read it to pick the backend protocol. Envoy Gateway accepts `grpc`. Traefik needs `kubernetes.io/h2c` when the pod serves plaintext (server.disableTls=true) and `https` when the pod serves TLS. For native gateway TLS through Istio sidecars, use `tcp`. Set to "" to omit the field. |
+| server.workspacePersistence | bool | `true` | When true, inject a workspace PVC mounted at `/sandbox` for Pod and VirtualMachine backends. |
+| server.runtimeBackend | string | `""` | Runtime backend for sandbox workloads. Set to `VirtualMachine` for KubeVirt VMs via agent-sandbox; empty or `Pod` keeps the Pod path. |
+| server.sandboxCommand | string | `""` | Default command for VirtualMachine sandboxes (`OPENSHELL_SANDBOX_COMMAND`). |
 | service.healthPort | int | `8081` | Gateway health service port. |
 | service.loadBalancerClass | string | `""` | Load balancer implementation (spec.loadBalancerClass). Requires service.type=LoadBalancer. Immutable while the Service remains a LoadBalancer, including an unset class; choose at creation or when converting another Service type. |
 | service.loadBalancerSourceRanges | list | `[]` | Client CIDR ranges for the load balancer. Requires service.type=LoadBalancer. Enforcement depends on the controller and does not restrict allocated node ports. |
