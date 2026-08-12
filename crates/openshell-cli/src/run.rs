@@ -8651,18 +8651,7 @@ fn format_endpoint(endpoint: &openshell_core::proto::NetworkEndpoint) -> String 
 #[cfg(test)]
 mod tests {
     use super::{
-        CreateAttemptPlan, CreateRetry, ForwardTcpConnectionError, MAX_CREATE_RETRY_TIMEOUT_SECS,
-        MAX_EXEC_WAIT_TIMEOUT_SECS, PolicyGetView, ProvisioningStep, build_sandbox_resource_limits,
-        create_retry_annotation, deadline_after, format_endpoint, format_log_line,
-        forward_requires_session_token, git_sync_files, has_main_process_result,
-        parse_cli_setting_value, parse_credential_expiry_cli_value, parse_driver_config_json,
-        parse_env_from_pairs, parse_secret_material_env_pairs, policy_revision_list_json,
-        policy_revision_to_json, proto_execution_timeout, provisioning_blocker_message,
-        provisioning_timeout_message, relay_local_socket, resolve_create_retry_timeout,
-        resolve_exec_wait_timeout, resolve_from, rewait_stopped_report,
-        rootfs_tar_sources_supported_for_gateway, sandbox_not_ready_report, sandbox_should_persist,
-        sandbox_upload_plan, server_readiness_rejection, service_endpoint_to_json,
-        service_status_error, service_url_for_gateway, workspace_member_to_json,
+        CreateAttemptPlan, CreateRetry, ForwardTcpConnectionError, MAX_CREATE_RETRY_TIMEOUT_SECS, MAX_EXEC_WAIT_TIMEOUT_SECS, PolicyGetView, ProvisioningStep, build_sandbox_resource_limits, create_retry_annotation, deadline_after, format_endpoint, format_log_line, forward_requires_session_token, git_sync_files, has_main_process_result, parse_cli_setting_value, parse_credential_expiry_cli_value, parse_driver_config_json, parse_env_from_pairs, parse_secret_material_env_pairs, policy_revision_list_json, policy_revision_to_json, proto_execution_timeout, provisioning_blocker_message, provisioning_timeout_message, relay_local_socket, resolve_create_retry_timeout, resolve_exec_wait_timeout, resolve_from, rewait_stopped_report, rootfs_tar_sources_supported_for_gateway, sandbox_not_ready_report, sandbox_should_persist, sandbox_upload_plan, server_readiness_rejection, service_endpoint_to_json, service_status_error, service_url_for_gateway, workspace_member_to_json, merge_workspace_pvc_into_driver_config, ready_false_condition_message,
     };
     use openshell_core::proto::TcpForwardFrame;
 
