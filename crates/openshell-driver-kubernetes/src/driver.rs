@@ -3019,7 +3019,6 @@ workspace: &sandbox.workspace,
             ssh_socket_path: self.ssh_socket_path(),
             client_tls_secret_name: &self.config.client_tls_secret_name,
             host_gateway_ip: &self.config.host_gateway_ip,
- 83a31282 (fix(k8s): mount VM SA token Secret by workspace-prefixed CR name)
             enable_user_namespaces: self.config.enable_user_namespaces,
             workspace_default_storage_size: self.config.effective_workspace_default_storage_size(),
             workspace_volume: self.config.workspace_volume,
@@ -9390,7 +9389,6 @@ struct SandboxPodParams<'a> {
     ssh_socket_path: &'a str,
     client_tls_secret_name: &'a str,
     host_gateway_ip: &'a str,
- 83a31282 (fix(k8s): mount VM SA token Secret by workspace-prefixed CR name)
     enable_user_namespaces: bool,
     workspace_default_storage_size: &'a str,
     /// Gateway-wide default workspace backing. Overridable per-sandbox via
@@ -9436,7 +9434,6 @@ workspace: "default",
             ssh_socket_path: "",
             client_tls_secret_name: "",
             host_gateway_ip: "",
- 83a31282 (fix(k8s): mount VM SA token Secret by workspace-prefixed CR name)
             enable_user_namespaces: false,
             workspace_default_storage_size: DEFAULT_WORKSPACE_STORAGE_SIZE,
             workspace_volume: WorkspaceVolume::PersistentVolumeClaim,
