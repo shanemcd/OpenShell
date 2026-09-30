@@ -175,6 +175,12 @@ impl KubernetesComputeDriver {
                 sandbox_runtime_image_pull_policy: self.config.sandbox_runtime_image_pull_policy,
                 service_account_name: &self.config.service_account_name,
                 sandbox_id: physical_id,
+                workspace: "default",
+                sandbox_name: physical_id,
+                grpc_endpoint: "",
+                ssh_socket_path: "",
+                client_tls_secret_name: "",
+                host_gateway_ip: "",
                 enable_user_namespaces: self.config.enable_user_namespaces,
                 workspace_default_storage_size: self
                     .config
@@ -185,12 +191,16 @@ impl KubernetesComputeDriver {
                     .config
                     .workspace_request_ephemeral_storage,
                 workspace_storage_class: &self.config.workspace_storage_class,
+                workspace_persistence: self.config.workspace_persistence,
+                workspace_pvc: "",
                 default_runtime_class_name: &self.config.default_runtime_class_name,
                 sandbox_node_selector: &self.config.sandbox_node_selector,
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
                 sandbox_secret_name: &names.sandbox_secret,
+                runtime_backend: &self.config.runtime_backend,
+                sandbox_command: &self.config.sandbox_command,
             },
         )
         .map_err(KubernetesDriverError::InvalidArgument)?;

@@ -248,6 +248,8 @@ fn split_quantity_suffix(quantity: &str) -> (&str, f64) {
         }
     }
     (quantity, 1.0)
+}
+
 /// Default non-root UID for relaxed Kubernetes network supervisor sidecars.
 pub const DEFAULT_PROXY_UID: u32 = 1337;
 
@@ -268,17 +270,6 @@ pub enum SupervisorSideloadMethod {
     /// Works on all Kubernetes versions.
     InitContainer,
 }
-/// Driver-owned requirements for the Kubernetes sandbox runtime.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct KubernetesSandboxRuntimeConfig {
-    /// Explicit operator assertion that the cluster CNI enforces
-    /// `networking.k8s.io/v1` `NetworkPolicy` for the sandbox namespaces.
-    pub network_policy_enforced: bool,
-    /// TCP port exposed by the workload boundary to its paired control pod.
-    pub boundary_port: u16,
-}
-
 
 /// Driver-owned requirements for the Kubernetes sandbox runtime.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2246,6 +2237,9 @@ mod tests {
         cfg.validate_workspace_sizes().unwrap();
         assert_eq!(cfg.effective_workspace_default_storage_size(), "20Gi");
         assert_eq!(cfg.effective_workspace_max_storage_size(), "30Gi");
+    }
+
+    #[test]
     fn default_workspace_persistence_is_enabled() {
         let cfg = KubernetesComputeConfig::default();
         assert!(cfg.workspace_persistence);
