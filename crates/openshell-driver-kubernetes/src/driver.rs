@@ -2628,7 +2628,7 @@ impl KubernetesComputeDriver {
             self.config.image_pull_secrets.iter().cloned().collect();
         let params = SandboxPodParams {
             image_pull_secrets: &image_pull_secrets,
-            ..self.admission_pod_params()
+            ..self.admission_pod_params(sandbox)
         };
         let rendered = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(tonic::Status::invalid_argument)?;
@@ -2646,7 +2646,7 @@ impl KubernetesComputeDriver {
 
     /// Render inputs for admission. Workspace settings must match creation so
     /// a per-sandbox size accepted at creation is not rejected here.
-    fn admission_pod_params(&self) -> SandboxPodParams<'_> {
+    fn admission_pod_params(&self, sandbox: &Sandbox) -> SandboxPodParams<'_> {
         SandboxPodParams {
             trusted_sidecar: self.config.trusted_sidecar.as_ref(),
             default_image: &self.config.default_image,
@@ -2658,6 +2658,7 @@ impl KubernetesComputeDriver {
             workspace_volume: self.config.workspace_volume,
             workspace_max_storage_size: self.config.effective_workspace_max_storage_size(),
             workspace_request_ephemeral_storage: self.config.workspace_request_ephemeral_storage,
+            kube_name: self.config.kube_resource_name(&sandbox.workspace, &sandbox.name),
             ..Default::default()
         }
     }
@@ -3004,6 +3005,7 @@ impl KubernetesComputeDriver {
             .map(|cfg| cfg.workspace_pvc)
             .filter(|claim| !claim.is_empty());
         let workspace_pvc = workspace_pvc_owned.as_deref().unwrap_or("");
+        let kube_name = self.config.kube_resource_name(workspace, name);
         let params = SandboxPodParams {
             trusted_sidecar: self.config.trusted_sidecar.as_ref(),
             default_image: &self.config.default_image,
@@ -3015,6 +3017,7 @@ impl KubernetesComputeDriver {
             sandbox_id: &sandbox.id,
 workspace: &sandbox.workspace,
             sandbox_name: &sandbox.name,
+            kube_name: kube_name.clone(),
             grpc_endpoint: &self.config.grpc_endpoint,
             ssh_socket_path: self.ssh_socket_path(),
             client_tls_secret_name: &self.config.client_tls_secret_name,
@@ -3036,7 +3039,6 @@ workspace: &sandbox.workspace,
 runtime_backend: &self.config.runtime_backend,
             sandbox_command: &self.config.sandbox_command,
         };
-        let kube_name = self.config.kube_resource_name(workspace, name);
         let mut data = sandbox_to_k8s_spec(sandbox.spec.as_ref(), &params)
             .map_err(KubernetesDriverError::InvalidArgument)?;
         if let Some(affinity) = self.node_supervisor_affinity().await? {
@@ -9631,6 +9633,7 @@ struct SandboxPodParams<'a> {
 /// OpenShell workspace (maps into the Kubernetes Sandbox CR name prefix).
     workspace: &'a str,
     sandbox_name: &'a str,
+    kube_name: String,
     grpc_endpoint: &'a str,
     ssh_socket_path: &'a str,
     client_tls_secret_name: &'a str,
@@ -9680,6 +9683,7 @@ impl Default for SandboxPodParams<'_> {
             sandbox_id: "",
 workspace: "default",
             sandbox_name: "",
+            kube_name: String::new(),
             grpc_endpoint: "",
             ssh_socket_path: "",
             client_tls_secret_name: "",
@@ -9961,7 +9965,7 @@ fn sandbox_to_k8s_spec_vm(
     // name (`{workspace}--{sandbox}`), not the bare OpenShell sandbox name.
     let sa_secret_name = format!(
         "{}-openshell-sa-token",
-        kube_resource_name(params.workspace, params.sandbox_name)
+        params.kube_name
     );
     let mut volumes = vec![serde_json::json!({
         "name": SERVICE_ACCOUNT_TOKEN_VOLUME_NAME,

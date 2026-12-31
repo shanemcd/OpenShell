@@ -177,6 +177,7 @@ impl KubernetesComputeDriver {
                 sandbox_id: physical_id,
                 workspace: "default",
                 sandbox_name: physical_id,
+                kube_name: physical_id.to_string(),
                 grpc_endpoint: "",
                 ssh_socket_path: "",
                 client_tls_secret_name: "",
