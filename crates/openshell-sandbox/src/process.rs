@@ -74,6 +74,30 @@ pub(crate) fn ocsf_launcher_process() -> openshell_ocsf::Process {
     openshell_ocsf::Process::new("openshell-sandbox", i64::from(std::process::id()))
 }
 
+impl ProcessEnforcementMode {
+    #[must_use]
+    pub const fn uses_privileged_process_setup(self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    #[must_use]
+    pub const fn enforces_child_sandbox(self) -> bool {
+        matches!(self, Self::Full | Self::NetworkOnly)
+    }
+}
+
+/// Whether Full-mode spawn should `drop_privileges` in `pre_exec` before exec.
+///
+/// Returns false when [`openshell_core::sandbox_env::DEFER_PRIVILEGE_DROP`] is
+/// `"1"` so the entrypoint can start as root (seal, then self-drop). SSH
+/// session spawns do not consult this helper.
+#[must_use]
+pub fn should_drop_privileges_before_exec() -> bool {
+    match std::env::var(openshell_core::sandbox_env::DEFER_PRIVILEGE_DROP) {
+        Ok(v) if v == "1" => false,
+        _ => true,
+    }
+}
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_child_sandbox(
     policy: &SandboxPolicy,
@@ -670,6 +694,33 @@ impl ProcessHandle {
                     // Landlock ruleset via restrict_self() and install the
                     // prebuilt seccomp filters.
                     // restrict_self() does not require root.
+// Enter network namespace before applying other restrictions.
+                    if let Some(fd) = netns_fd {
+                        let result = libc::setns(fd, libc::CLONE_NEWNET);
+                        if result != 0 {
+                            return Err(std::io::Error::other(format!(
+                                "failed to enter network namespace: {}",
+                                std::io::Error::last_os_error()
+                            )));
+                        }
+                    }
+
+                    // Drop privileges unless the guest opted into a root
+                    // entrypoint (OPENSHELL_DEFER_PRIVILEGE_DROP=1). initgroups/
+                    // setgid/setuid need /etc/group and /etc/passwd which would
+                    // be blocked if Landlock were already enforced.
+                    if enforcement_mode.uses_privileged_process_setup()
+                        && should_drop_privileges_before_exec()
+                    {
+                        drop_privileges_with_identity(&policy, resolved_identity)
+                            .map_err(|err| std::io::Error::other(err.to_string()))?;
+                    }
+                    harden_child_process().map_err(|err| std::io::Error::other(err.to_string()))?;
+
+                    // Phase 2: Enforce the prepared Landlock ruleset via
+                    // restrict_self() + apply seccomp. restrict_self() does
+                    // not require root (and also works when the entrypoint
+                    // remains root under DEFER_PRIVILEGE_DROP).
                     #[cfg(target_os = "linux")]
                     child_install.enforce()?;
 
@@ -687,6 +738,14 @@ impl ProcessHandle {
         // here is otherwise indistinguishable from a missing working directory
         // or interpreter, and is a common failure on images that lack the
         // requested shell/binary (e.g. bash on Alpine).
+        if enforcement_mode.uses_privileged_process_setup()
+            && !should_drop_privileges_before_exec()
+        {
+            info!(
+                program,
+                "Deferring privilege drop: entrypoint starts as root and must drop itself"
+            );
+        }
         #[cfg(target_os = "linux")]
         let mut child = landlock_report
             .spawn_and_drain(|| spawn_command_with_workload_launcher(launcher, cmd))
@@ -805,12 +864,30 @@ impl ProcessHandle {
                     }
 
                     harden_child_process()?;
+// Drop privileges before applying sandbox restrictions
+                    // unless OPENSHELL_DEFER_PRIVILEGE_DROP=1.
+                    if enforcement_mode.uses_privileged_process_setup()
+                        && should_drop_privileges_before_exec()
+                    {
+                        drop_privileges_with_identity(&policy, resolved_identity)
+                            .map_err(|err| std::io::Error::other(err.to_string()))?;
+                    }
+                    harden_child_process().map_err(|err| std::io::Error::other(err.to_string()))?;
                     sandbox::apply(&policy, workdir.as_deref())
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
 
                     Ok(())
                 });
             }
+        }
+
+        if enforcement_mode.uses_privileged_process_setup()
+            && !should_drop_privileges_before_exec()
+        {
+            info!(
+                program,
+                "Deferring privilege drop: entrypoint starts as root and must drop itself"
+            );
         }
 
         let mut child = cmd.spawn().into_diagnostic()?;
@@ -1110,6 +1187,477 @@ fn validated_workspace_components(root: &Path) -> Result<Vec<std::ffi::OsString>
             )),
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn identity_can_traverse(
+    metadata: &std::fs::Metadata,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    supplementary_gids: &[Gid],
+) -> bool {
+    identity_has_permissions(metadata, uid, gid, supplementary_gids, 0o1)
+}
+
+#[cfg(unix)]
+fn identity_has_permissions(
+    metadata: &std::fs::Metadata,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    supplementary_gids: &[Gid],
+    required: u32,
+) -> bool {
+    let user_id = uid.unwrap_or_else(nix::unistd::geteuid).as_raw();
+    if user_id == 0 {
+        return true;
+    }
+
+    let group_id = gid.unwrap_or_else(nix::unistd::getegid).as_raw();
+    let mode = metadata.permissions().mode();
+    if metadata.uid() == user_id {
+        mode & (required << 6) == required << 6
+    } else if metadata.gid() == group_id
+        || supplementary_gids
+            .iter()
+            .any(|supplementary_gid| supplementary_gid.as_raw() == metadata.gid())
+    {
+        mode & (required << 3) == required << 3
+    } else {
+        mode & required == required
+    }
+}
+
+#[cfg(not(any(
+    target_os = "aix",
+    target_os = "haiku",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "redox",
+    target_os = "solaris"
+)))]
+fn named_user_supplementary_groups(user_name: &str, primary_gid: Gid) -> Result<Vec<Gid>> {
+    let user_name = CString::new(user_name).map_err(|_| miette::miette!("Invalid user name"))?;
+    nix::unistd::getgrouplist(user_name.as_c_str(), primary_gid).into_diagnostic()
+}
+
+#[cfg(any(
+    target_os = "aix",
+    target_os = "haiku",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "macos",
+    target_os = "redox",
+    target_os = "solaris"
+))]
+#[allow(clippy::unnecessary_wraps)]
+fn named_user_supplementary_groups(_user_name: &str, _primary_gid: Gid) -> Result<Vec<Gid>> {
+    // Privilege dropping does not call initgroups on these targets.
+    Ok(Vec::new())
+}
+
+#[cfg(unix)]
+fn chown_children(
+    dir: &Path,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    do_chown: &impl Fn(&Path, Option<Uid>, Option<Gid>) -> nix::Result<()>,
+) -> Result<()> {
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.into_diagnostic()?;
+                chown_recursive(&entry.path(), uid, gid, do_chown)?;
+            }
+        }
+        Err(error) => {
+            debug!(
+                path = %dir.display(),
+                %error,
+                "Cannot list directory during sandbox home chown"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn chown_recursive(
+    path: &Path,
+    uid: Option<Uid>,
+    gid: Option<Gid>,
+    do_chown: &impl Fn(&Path, Option<Uid>, Option<Gid>) -> nix::Result<()>,
+) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path).into_diagnostic()?;
+    if meta.file_type().is_symlink() {
+        debug!(path = %path.display(), "Skipping symlink during sandbox home chown");
+        return Ok(());
+    }
+
+    if let Err(error) = do_chown(path, uid, gid) {
+        if error == nix::errno::Errno::EROFS {
+            debug!(path = %path.display(), "Skipping read-only path during sandbox home chown");
+            return Ok(());
+        }
+        return Err(error).into_diagnostic();
+    }
+
+    if meta.is_dir() {
+        chown_children(path, uid, gid, do_chown)?;
+    }
+
+    Ok(())
+}
+
+/// Prepare filesystem for the sandboxed process.
+///
+/// Creates `read_write` directories if they don't exist and sets ownership
+/// on newly-created paths to the configured sandbox user/group. This runs as
+/// the supervisor (root) before forking the child process.
+///
+/// Accepts both name-based identities (resolved via `/etc/passwd`) and numeric
+/// UIDs/GIDs (passed directly to `chown` without a passwd lookup).
+#[cfg(unix)]
+pub fn prepare_filesystem(policy: &SandboxPolicy) -> Result<()> {
+    prepare_filesystem_with_identity(policy, ResolvedProcessIdentity::default(), None, false)
+}
+
+#[cfg(unix)]
+pub fn prepare_filesystem_with_identity(
+    policy: &SandboxPolicy,
+    resolved_identity: ResolvedProcessIdentity,
+    workdir: Option<&str>,
+    prepare_workspace: bool,
+) -> Result<()> {
+    use nix::unistd::chown;
+
+    // If no user/group configured, nothing to do
+    if policy
+        .process
+        .run_as_user
+        .as_deref()
+        .is_none_or(str::is_empty)
+        && policy
+            .process
+            .run_as_group
+            .as_deref()
+            .is_none_or(str::is_empty)
+    {
+        return Ok(());
+    }
+
+    let (uid, gid, supplementary_gids) = resolve_filesystem_identity(policy, resolved_identity)?;
+
+    // Docker owns workspace resolution and must make the selected root usable
+    // by the final effective identity, including when both policy identity
+    // fields were explicit. Validate it before processing any user-authored
+    // read-write paths so an unsafe image path fails first. Other drivers
+    // retain their preparation.
+    if prepare_workspace {
+        let workspace = workdir.ok_or_else(|| {
+            miette::miette!("local container driver did not supply a workspace workdir")
+        })?;
+        let workspace = Path::new(workspace);
+        if workspace == Path::new(openshell_core::driver_mounts::DEFAULT_WORKSPACE_ROOT) {
+            info!(path = %workspace.display(), ?uid, ?gid, "Preparing managed workspace");
+            prepare_oci_workspace(workspace, uid, gid, &supplementary_gids)?;
+        } else {
+            info!(path = %workspace.display(), ?uid, ?gid, "Validating image workspace authority");
+            #[cfg(target_os = "linux")]
+            validate_oci_workspace_in_subprocess(policy, resolved_identity, workspace)?;
+            #[cfg(not(target_os = "linux"))]
+            validate_oci_workspace(workspace, uid, gid, &supplementary_gids)?;
+        }
+    }
+
+    // Create missing read_write paths and only chown the ones we created.
+    for path in &policy.filesystem.read_write {
+        if prepare_read_write_path(path)? {
+            debug!(
+                path = %path.display(),
+                ?uid,
+                ?gid,
+                "Setting ownership on newly created read_write path"
+            );
+            chown(path, uid, gid).into_diagnostic()?;
+        }
+    }
+
+    // Retain the existing Kubernetes/OpenShift behavior for driver-injected
+    // numeric identities. Docker clears this variable and does not receive
+    // identity-specific workspace preparation. Under DEFER_PRIVILEGE_DROP the
+    // entrypoint stays root after this chown so it can seal trust anchors.
+    if std::env::var(openshell_core::sandbox_env::SANDBOX_UID).is_ok_and(|uid| !uid.is_empty()) {
+        let sandbox_home = Path::new("/sandbox");
+        if sandbox_home.exists() {
+            info!(?uid, ?gid, "Chowning /sandbox for driver-injected UID/GID");
+            chown_sandbox_home(sandbox_home, uid, gid)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn resolve_filesystem_identity(
+    policy: &SandboxPolicy,
+    resolved_identity: ResolvedProcessIdentity,
+) -> Result<(Option<Uid>, Option<Gid>, Vec<Gid>)> {
+    let user_name = policy
+        .process
+        .run_as_user
+        .as_deref()
+        .filter(|name| !name.is_empty());
+    let group_name = policy
+        .process
+        .run_as_group
+        .as_deref()
+        .filter(|name| !name.is_empty());
+
+    let uid = match resolved_identity.uid() {
+        Some(uid) => Some(Uid::from_raw(uid)),
+        None => match user_name {
+            Some(name) if name.parse::<u32>().is_ok() => {
+                Some(Uid::from_raw(name.parse().into_diagnostic()?))
+            }
+            Some(name) => User::from_name(name).into_diagnostic()?.map(|u| u.uid),
+            _ => None,
+        },
+    };
+
+    // Resolve GID: numeric values are passed directly; names resolve via group.
+    let gid = match resolved_identity.gid() {
+        Some(gid) => Some(Gid::from_raw(gid)),
+        None => match group_name {
+            Some(name) if name.parse::<u32>().is_ok() => {
+                Some(Gid::from_raw(name.parse().into_diagnostic()?))
+            }
+            Some(name) => Group::from_name(name).into_diagnostic()?.map(|g| g.gid),
+            _ => None,
+        },
+    };
+
+    let supplementary_gids = match user_name {
+        Some(name) if name.parse::<u32>().is_err() => {
+            let primary_gid = if let Some(gid) = gid {
+                gid
+            } else {
+                let uid =
+                    uid.ok_or_else(|| miette::miette!("Failed to resolve sandbox user '{name}'"))?;
+                User::from_uid(uid)
+                    .into_diagnostic()?
+                    .ok_or_else(|| miette::miette!("Failed to resolve user from UID {uid}"))?
+                    .gid
+            };
+            if resolved_identity.uid().is_some() {
+                crate::identity::resolve_oci_supplementary_gids(name, primary_gid.as_raw())?
+                    .into_iter()
+                    .map(Gid::from_raw)
+                    .collect()
+            } else {
+                named_user_supplementary_groups(name, primary_gid)?
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    Ok((uid, gid, supplementary_gids))
+}
+
+#[cfg(not(unix))]
+pub fn prepare_filesystem(_policy: &SandboxPolicy) -> Result<()> {
+    Ok(())
+}
+
+// `effective_gid`/`effective_uid` are intentionally parallel names (same role
+// for different identifiers) and the noise from renaming would obscure intent.
+#[cfg(unix)]
+#[allow(clippy::similar_names)]
+pub fn drop_privileges(policy: &SandboxPolicy) -> Result<()> {
+    drop_privileges_with_identity(policy, ResolvedProcessIdentity::default())
+}
+
+#[cfg(unix)]
+#[allow(clippy::similar_names)]
+pub fn drop_privileges_with_identity(
+    policy: &SandboxPolicy,
+    resolved_identity: ResolvedProcessIdentity,
+) -> Result<()> {
+    let user_name = match policy.process.run_as_user.as_deref() {
+        Some(name) if !name.is_empty() => Some(name),
+        _ => None,
+    };
+    let group_name = match policy.process.run_as_group.as_deref() {
+        Some(name) if !name.is_empty() => Some(name),
+        _ => None,
+    };
+
+    // If no user/group is configured and we are running as root, fall back to
+    // "sandbox:sandbox" instead of silently keeping root.  This covers the
+    // local/dev-mode path for drivers that provide no identity metadata.
+    // For non-root runtimes, the no-op is safe -- we are already unprivileged.
+    if user_name.is_none() && group_name.is_none() {
+        if nix::unistd::geteuid().is_root() {
+            let mut fallback = policy.clone();
+            fallback.process.run_as_user = Some("sandbox".into());
+            fallback.process.run_as_group = Some("sandbox".into());
+            return drop_privileges_with_identity(&fallback, resolved_identity);
+        }
+        return Ok(());
+    }
+
+    // Resolve UID: numeric values are used directly; names resolve via passwd.
+    let target_uid = match resolved_identity.uid() {
+        Some(uid) => Uid::from_raw(uid),
+        None => match user_name {
+            Some(name) if name.parse::<u32>().is_ok() => {
+                Uid::from_raw(name.parse().into_diagnostic()?)
+            }
+            Some(name) => {
+                User::from_name(name)
+                    .into_diagnostic()?
+                    .ok_or_else(|| miette::miette!("Sandbox user not found: {name}"))?
+                    .uid
+            }
+            None => nix::unistd::geteuid(),
+        },
+    };
+
+    // Resolve group: if a numeric GID is configured use it directly.
+    // Otherwise try name resolution, then fall back to current user's primary group.
+    let target_gid = match resolved_identity.gid() {
+        Some(gid) => Gid::from_raw(gid),
+        None => match group_name {
+            Some(name) if name.parse::<u32>().is_ok() => {
+                Gid::from_raw(name.parse().into_diagnostic()?)
+            }
+            Some(name) => {
+                Group::from_name(name)
+                    .into_diagnostic()?
+                    .ok_or_else(|| miette::miette!("Sandbox group not found: {name}"))?
+                    .gid
+            }
+            None => match target_uid.as_raw() {
+                0 => nix::unistd::getegid(),
+                _ => Group::from_gid(
+                    User::from_uid(target_uid)
+                        .into_diagnostic()?
+                        .ok_or_else(|| {
+                            miette::miette!("Failed to resolve user from UID {target_uid}")
+                        })?
+                        .gid,
+                )
+                .into_diagnostic()?
+                .map_or_else(nix::unistd::getegid, |g| g.gid),
+            },
+        },
+    };
+
+    // Resolve the name for initgroups only for the existing explicit-policy
+    // path. OCI-derived users carry a numeric UID from the bounded parser and
+    // must not be looked up again through NSS.
+    let user_name_is_numeric = user_name.is_some_and(|n| n.parse::<u32>().is_ok());
+    let initgroups_name =
+        if user_name.is_some() && !user_name_is_numeric && resolved_identity.uid().is_none() {
+            Some(
+                User::from_uid(target_uid)
+                    .into_diagnostic()?
+                    .ok_or_else(|| {
+                        miette::miette!("Failed to resolve user record for UID {target_uid}")
+                    })?
+                    .name,
+            )
+        } else {
+            None
+        };
+
+    if target_uid != nix::unistd::geteuid() {
+        if resolved_identity.uses_oci_user_fallback() {
+            // OCI named users use the bounded /etc/group parser shared with
+            // workspace validation. Numeric OCI users resolve to an empty
+            // list. Never retain the root supervisor's inherited groups.
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "haiku",
+                target_os = "redox"
+            )))]
+            {
+                let (_, _, supplementary_gids) =
+                    resolve_filesystem_identity(policy, resolved_identity)?;
+                nix::unistd::setgroups(&supplementary_gids).into_diagnostic()?;
+            }
+        } else if let Some(ref user_name) = initgroups_name {
+            let user_cstr = CString::new(user_name.as_str())
+                .map_err(|_| miette::miette!("Invalid user name"))?;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "haiku",
+                target_os = "redox"
+            ))]
+            {
+                let _ = user_cstr;
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "haiku",
+                target_os = "redox"
+            )))]
+            {
+                nix::unistd::initgroups(user_cstr.as_c_str(), target_gid).into_diagnostic()?;
+            }
+        }
+    }
+
+    if target_gid != nix::unistd::getegid() {
+        nix::unistd::setgid(target_gid).into_diagnostic()?;
+    }
+
+    // Verify effective GID actually changed (defense-in-depth, CWE-250 / CERT POS37-C)
+    let effective_gid = nix::unistd::getegid();
+    if effective_gid != target_gid {
+        return Err(miette::miette!(
+            "Privilege drop verification failed: expected effective GID {}, got {}",
+            target_gid,
+            effective_gid
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    if nix::unistd::geteuid().is_root() {
+        drop_capability_bounding_set()?;
+    }
+
+    if user_name.is_some() {
+        if target_uid != nix::unistd::geteuid() {
+            nix::unistd::setuid(target_uid).into_diagnostic()?;
+        }
+
+        // Verify effective UID actually changed (defense-in-depth, CWE-250 / CERT POS37-C)
+        let effective_uid = nix::unistd::geteuid();
+        if effective_uid != target_uid {
+            return Err(miette::miette!(
+                "Privilege drop verification failed: expected effective UID {}, got {}",
+                target_uid,
+                effective_uid
+            ));
+        }
+
+        // Verify root cannot be re-acquired (CERT POS37-C hardening).
+        // If we dropped from root, setuid(0) must fail; success means privileges
+        // were not fully relinquished.
+        if nix::unistd::setuid(Uid::from_raw(0)).is_ok() && target_uid.as_raw() != 0 {
+            return Err(miette::miette!(
+                "Privilege drop verification failed: process can still re-acquire root (UID 0) \
+                 after switching to UID {}",
+                target_uid
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Process exit status.
@@ -1705,6 +2253,382 @@ mod tests {
         );
     }
 
+    /// Unknown names may yield `Ok(None)` (`… not found …`) or `Err` when NSS fails first
+    /// (e.g. `ENOENT: No such file or directory`).
+    fn assert_unknown_identity_lookup_failed(msg: &str) {
+        assert!(
+            msg.contains("not found")
+                || msg.contains("ENOENT")
+                || msg.contains("No such file or directory"),
+            "expected unknown user/group lookup failure (…not found… or ENOENT): {msg}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn explicit_identity_accepts_non_root_system_ids() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some("101".into()),
+            run_as_group: Some("102".into()),
+        });
+
+        assert!(validate_sandbox_user(&policy).is_ok());
+        assert!(validate_sandbox_group(&policy).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolved_oci_identity_accepts_non_root_system_ids() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some("app".into()),
+            run_as_group: Some("staff".into()),
+        });
+        let resolved = ResolvedProcessIdentity::new(Some(101), Some(102));
+
+        assert!(validate_sandbox_user_with_identity(&policy, resolved).is_ok());
+        assert!(validate_sandbox_group_with_identity(&policy, resolved).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn completed_runtime_identity_rejects_numeric_root() {
+        let root_user = policy_with_process(ProcessPolicy {
+            run_as_user: Some("0".into()),
+            run_as_group: Some("102".into()),
+        });
+        let root_group = policy_with_process(ProcessPolicy {
+            run_as_user: Some("101".into()),
+            run_as_group: Some("0".into()),
+        });
+
+        assert!(validate_sandbox_user(&root_user).is_err());
+        assert!(validate_sandbox_group(&root_group).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn resolved_oci_components_do_not_repeat_nss_validation() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some("__oci_name_not_in_host_nss__".into()),
+            run_as_group: Some("__oci_group_not_in_host_nss__".into()),
+        });
+        let resolved = ResolvedProcessIdentity::new(Some(1234), Some(1235));
+
+        assert!(validate_sandbox_user_with_identity(&policy, resolved).is_ok());
+        assert!(validate_sandbox_group_with_identity(&policy, resolved).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn explicit_policy_components_keep_existing_validation_path() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some("__explicit_name_not_in_host_nss__".into()),
+            run_as_group: Some("__oci_group_not_in_host_nss__".into()),
+        });
+        let resolved = ResolvedProcessIdentity::new(None, Some(1235));
+
+        assert!(validate_sandbox_user_with_identity(&policy, resolved).is_err());
+        assert!(validate_sandbox_group_with_identity(&policy, resolved).is_ok());
+    }
+
+#[test]
+    fn full_enforcement_uses_privileged_setup_and_child_sandbox() {
+        assert!(ProcessEnforcementMode::Full.uses_privileged_process_setup());
+        assert!(ProcessEnforcementMode::Full.enforces_child_sandbox());
+    }
+
+    #[test]
+    fn network_only_enforcement_keeps_child_sandbox_without_privileged_setup() {
+        assert!(!ProcessEnforcementMode::NetworkOnly.uses_privileged_process_setup());
+        assert!(ProcessEnforcementMode::NetworkOnly.enforces_child_sandbox());
+    }
+
+    /// Serialize env mutations across defer-privilege-drop tests.
+    static DEFER_PRIVILEGE_DROP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn with_defer_privilege_drop_env<F: FnOnce()>(value: Option<&str>, f: F) {
+        let _guard = DEFER_PRIVILEGE_DROP_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // SAFETY: serialized by DEFER_PRIVILEGE_DROP_ENV_LOCK; restored below.
+        #[allow(unsafe_code)]
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var(
+                    openshell_core::sandbox_env::DEFER_PRIVILEGE_DROP,
+                    v,
+                ),
+                None => std::env::remove_var(openshell_core::sandbox_env::DEFER_PRIVILEGE_DROP),
+            }
+        }
+        f();
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::remove_var(openshell_core::sandbox_env::DEFER_PRIVILEGE_DROP);
+        }
+    }
+
+    #[test]
+    fn should_drop_privileges_before_exec_respects_defer_flag() {
+        with_defer_privilege_drop_env(None, || {
+            assert!(should_drop_privileges_before_exec());
+        });
+        with_defer_privilege_drop_env(Some("1"), || {
+            assert!(!should_drop_privileges_before_exec());
+        });
+        with_defer_privilege_drop_env(Some("0"), || {
+            assert!(should_drop_privileges_before_exec());
+        });
+    }
+    #[cfg(target_os = "linux")]
+    fn capability_bounding_set_clear_available() -> bool {
+        capctl::caps::CapState::get_current()
+            .is_ok_and(|state| state.effective.has(capctl::caps::Cap::SETPCAP))
+            || capctl::caps::bounding::probe().is_empty()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capability_bounding_set_clear_accepts_empty_eperm() {
+        let remaining = capctl::caps::CapSet::empty();
+
+        assert!(
+            validate_capability_bounding_set_clear(
+                Err(capctl::Error::from_code(libc::EPERM)),
+                remaining,
+                || Ok(()),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capability_bounding_set_clear_rejects_nonempty_eperm() {
+        let mut remaining = capctl::caps::CapSet::empty();
+        remaining.add(capctl::caps::Cap::CHOWN);
+
+        let result = validate_capability_bounding_set_clear(
+            Err(capctl::Error::from_code(libc::EPERM)),
+            remaining,
+            || panic!("unknown capabilities should not be checked when known caps remain"),
+        );
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to clear child capability bounding set")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capability_bounding_set_clear_rejects_nonempty_success() {
+        let mut remaining = capctl::caps::CapSet::empty();
+        remaining.add(capctl::caps::Cap::CHOWN);
+
+        let result = validate_capability_bounding_set_clear(Ok(()), remaining, || {
+            panic!("unknown capabilities should not be checked when known caps remain")
+        });
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("capabilities remain raised")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capability_bounding_set_clear_rejects_unknown_eperm() {
+        let remaining = capctl::caps::CapSet::empty();
+
+        let result = validate_capability_bounding_set_clear(
+            Err(capctl::Error::from_code(libc::EPERM)),
+            remaining,
+            || Err(capctl::Error::from_code(libc::EPERM)),
+        );
+
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("Failed to clear unknown child capability bounding set entries")
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn capability_probe_child() {
+        if std::env::var_os("OPENSHELL_TEST_PROBE_CHILD_CAPS").is_none() {
+            return;
+        }
+
+        assert!(
+            capctl::caps::bounding::probe().is_empty(),
+            "child CapBnd should be empty after exec"
+        );
+    }
+
+    #[test]
+    fn drop_privileges_noop_when_no_user_or_group() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: None,
+            run_as_group: None,
+        });
+        if nix::unistd::geteuid().is_root() {
+            // As root, drop_privileges falls back to "sandbox:sandbox".
+            // If that user exists, it succeeds; if not (e.g. CI), it
+            // must error rather than silently keep root.
+            let has_sandbox = User::from_name("sandbox").ok().flatten().is_some();
+            assert_eq!(drop_privileges(&policy).is_ok(), has_sandbox);
+        } else {
+            assert!(drop_privileges(&policy).is_ok());
+        }
+    }
+
+    #[test]
+    fn drop_privileges_noop_when_empty_strings() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(String::new()),
+            run_as_group: Some(String::new()),
+        });
+        if nix::unistd::geteuid().is_root() {
+            let has_sandbox = User::from_name("sandbox").ok().flatten().is_some();
+            assert_eq!(drop_privileges(&policy).is_ok(), has_sandbox);
+        } else {
+            assert!(drop_privileges(&policy).is_ok());
+        }
+    }
+
+    #[test]
+    fn drop_privileges_succeeds_for_current_group() {
+        // Set only run_as_group (no run_as_user) so that initgroups() is not
+        // called.  initgroups(3) requires CAP_SETGID/root even when the target
+        // is the current user, so it cannot be exercised without elevated
+        // privileges.  This test covers the setgid() + GID post-condition
+        // verification path without needing root.
+        let current_group = Group::from_gid(nix::unistd::getegid())
+            .expect("getgrgid")
+            .expect("current group entry");
+
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: None,
+            run_as_group: Some(current_group.name),
+        });
+
+        let result = drop_privileges(&policy);
+        #[cfg(target_os = "linux")]
+        {
+            if nix::unistd::geteuid().is_root() && !capability_bounding_set_clear_available() {
+                let msg = format!("{}", result.unwrap_err());
+                assert!(
+                    msg.contains("Failed to clear child capability bounding set"),
+                    "unexpected failure: {msg}"
+                );
+                return;
+            }
+        }
+        assert!(result.is_ok(), "drop_privileges failed: {result:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn drop_privileges_clears_bounding_set_for_spawned_child_when_permitted() {
+        use std::os::unix::process::CommandExt;
+
+        if !capability_bounding_set_clear_available() {
+            eprintln!(
+                "skipping: CAP_SETPCAP is not effective and the capability bounding set is nonempty"
+            );
+            return;
+        }
+
+        let current_group = Group::from_gid(nix::unistd::getegid())
+            .expect("getgrgid")
+            .expect("current group entry");
+
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: None,
+            run_as_group: Some(current_group.name),
+        });
+
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current exe"));
+        cmd.arg("capability_probe_child")
+            .arg("--nocapture")
+            .env("OPENSHELL_TEST_PROBE_CHILD_CAPS", "1")
+            .stdin(StdStdio::null())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped());
+
+        unsafe {
+            cmd.pre_exec(move || {
+                drop_privileges(&policy).map_err(|err| std::io::Error::other(err.to_string()))
+            });
+        }
+
+        let output = cmd.output().expect("spawn child status probe");
+        assert!(
+            output.status.success(),
+            "status probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "initgroups(3) requires CAP_SETGID; run as root: sudo cargo test -- --ignored"]
+    fn drop_privileges_succeeds_for_current_user() {
+        // Exercises the full privilege-drop path including initgroups(),
+        // setgid(), setuid(), and the root-reacquisition check.  Requires
+        // CAP_SETGID (root) because initgroups(3) calls setgroups(2)
+        // internally.  Fixes: https://github.com/NVIDIA/OpenShell/issues/622
+        let current_user = User::from_uid(nix::unistd::geteuid())
+            .expect("getpwuid")
+            .expect("current user entry");
+        let current_group = Group::from_gid(nix::unistd::getegid())
+            .expect("getgrgid")
+            .expect("current group entry");
+
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(current_user.name),
+            run_as_group: Some(current_group.name),
+        });
+
+        assert!(drop_privileges(&policy).is_ok());
+    }
+
+    #[test]
+    fn drop_privileges_fails_for_nonexistent_user() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some("__nonexistent_test_user_42__".to_string()),
+            run_as_group: None,
+        });
+
+        let result = drop_privileges(&policy);
+        assert!(result.is_err());
+        let msg = format!("{}", result.unwrap_err());
+        assert_unknown_identity_lookup_failed(&msg);
+    }
+
+    #[test]
+    fn drop_privileges_fails_for_nonexistent_group() {
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: None,
+            run_as_group: Some("__nonexistent_test_group_42__".to_string()),
+        });
+
+        let result = drop_privileges(&policy);
+        assert!(result.is_err());
+        let msg = format!("{}", result.unwrap_err());
+        assert_unknown_identity_lookup_failed(&msg);
+    }
+
     #[cfg(unix)]
     #[allow(unsafe_code)]
     fn probe_hardened_child(probe: unsafe fn() -> i64) -> i64 {
@@ -2232,5 +3156,123 @@ mod tests {
             );
         }
         assert!(stdout.contains("PATH=/usr/bin:/bin"));
+    }
+
+    // ---- Numeric UID tests (Phase 2) ----
+
+    // Even a failing setuid(0) probe synchronizes libc credentials across all
+    // threads. Other tests own seccomp-notified launcher threads in this same
+    // process; signaling those while they await their broker can deadlock the
+    // parallel harness. Re-exec just the credential probe, without those threads.
+    fn numeric_uid_probe_runs_in_child(test_name: &str) -> bool {
+        const MARKER: &str = "OPENSHELL_TEST_ISOLATED_NUMERIC_UID_PROBE";
+        if std::env::var(MARKER).as_deref() == Ok(test_name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+            .env(MARKER, test_name)
+            .output()
+            .expect("run isolated credential probe");
+        assert!(
+            output.status.success(),
+            "isolated credential probe failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn drop_privileges_accepts_numeric_uid() {
+        if !numeric_uid_probe_runs_in_child("process::tests::drop_privileges_accepts_numeric_uid") {
+            return;
+        }
+        // When running as non-root, a numeric UID/GID that matches the
+        // current process should succeed without any passwd lookup.
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+
+        let uid_raw = nix::unistd::geteuid().as_raw();
+        let gid_raw = nix::unistd::getegid().as_raw();
+
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(uid_raw.to_string()),
+            run_as_group: Some(gid_raw.to_string()),
+        });
+
+        assert!(
+            drop_privileges(&policy).is_ok(),
+            "should accept current process UID/GID as numeric strings"
+        );
+    }
+
+    #[test]
+    fn drop_privileges_numeric_uid_skips_initgroups() {
+        if !numeric_uid_probe_runs_in_child(
+            "process::tests::drop_privileges_numeric_uid_skips_initgroups",
+        ) {
+            return;
+        }
+        // When running as non-root with a numeric user but group matches,
+        // initgroups should not be called (guard: target_uid != geteuid()).
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+
+        let current_uid = nix::unistd::geteuid().as_raw();
+
+        // Use a different group name that exists (the current one).
+        let current_group = Group::from_gid(nix::unistd::getegid())
+            .expect("should resolve current group")
+            .expect("current group should exist");
+
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some(current_uid.to_string()), // numeric UID, no passwd entry needed
+            run_as_group: Some(current_group.name),     // name-based group
+        });
+
+        assert!(
+            drop_privileges(&policy).is_ok(),
+            "should accept numeric UID with name-based group (initgroups guarded)"
+        );
+    }
+
+    #[test]
+    fn numeric_uid_privilege_drop_child() {
+        if std::env::var_os("OPENSHELL_TEST_NUMERIC_UID_CHILD").is_none() {
+            return;
+        }
+        let policy = policy_with_process(ProcessPolicy {
+            run_as_user: Some("999999".into()),
+            run_as_group: Some("999999".into()),
+        });
+        match drop_privileges(&policy) {
+            Ok(()) => {}
+            Err(e) => {
+                assert!(
+                    !e.to_string().contains("Failed to resolve user record"),
+                    "unexpected error for numeric UID without passwd entry: {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drop_privileges_numeric_uid_without_passwd_entry_skips_lookup() {
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("current exe"));
+        cmd.arg("numeric_uid_privilege_drop_child")
+            .arg("--nocapture")
+            .env("OPENSHELL_TEST_NUMERIC_UID_CHILD", "1")
+            .stdin(StdStdio::null())
+            .stdout(StdStdio::piped())
+            .stderr(StdStdio::piped());
+        let output = cmd.output().expect("spawn child");
+        assert!(
+            output.status.success(),
+            "numeric UID privilege drop child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
