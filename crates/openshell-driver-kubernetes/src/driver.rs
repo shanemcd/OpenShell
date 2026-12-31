@@ -3042,8 +3042,10 @@ runtime_backend: &self.config.runtime_backend,
         if let Some(affinity) = self.node_supervisor_affinity().await? {
             data["spec"]["podTemplate"]["spec"]["affinity"] = affinity;
         }
-        self.create_sandbox_runtime_fence(&target_namespace, &proxy_names)
-            .await?;
+        if !self.config.is_vm_backend() {
+            self.create_sandbox_runtime_fence(&target_namespace, &proxy_names)
+                .await?;
+        }
         // A missing bootstrap Secret keeps both pods inert as defense in
         // depth, but the CR is also created suspended so the controller
         // never races an unfenced workload into execution.
@@ -3709,6 +3711,162 @@ runtime_backend: &self.config.runtime_backend,
         Ok(())
     }
 
+    async fn create_vm_sandbox_runtime_companions(
+        &self,
+        namespace: &str,
+        cr_name: &str,
+        sandbox_api: &AgentSandboxApi,
+        sandbox_cr: &DynamicObject,
+    ) -> Result<String, KubernetesDriverError> {
+        let cr_uid = sandbox_cr.metadata.uid.as_deref().ok_or_else(|| {
+            KubernetesDriverError::Message("created Sandbox CR has no UID".to_string())
+        })?;
+        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+            sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
+        })
+        .await?;
+        let bootstrap_uid = self
+            .wait_for_vm_bootstrap(namespace, cr_name, cr_uid)
+            .await?;
+        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
+        })
+        .await?;
+        let object = sandbox_api
+            .api
+            .get(cr_name)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        self.complete_sandbox_runtime_bootstrap(sandbox_api, &object)
+            .await;
+        Ok(kubernetes_runtime_identity(namespace, cr_uid, &bootstrap_uid))
+    }
+
+    async fn start_vm_sandbox_runtime_generation(
+        &self,
+        object: &DynamicObject,
+        lookup_api: &AgentSandboxApi,
+        generation: &str,
+        launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
+    ) -> Result<String, KubernetesDriverError> {
+        let namespace = object
+            .metadata
+            .namespace
+            .clone()
+            .unwrap_or_else(|| self.config.namespace.clone());
+        let cr_name = object.metadata.name.clone().ok_or_else(|| {
+            KubernetesDriverError::Message("sandbox resource has no name".to_string())
+        })?;
+        let cr_uid = object.metadata.uid.clone().ok_or_else(|| {
+            KubernetesDriverError::Message("sandbox resource has no UID".to_string())
+        })?;
+        let vmis = vm_instance_api(self.client.clone(), &namespace);
+        if let Some(vmi) = vmis
+            .get_opt(&cr_name)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?
+        {
+            if vm_instance_ready(&vmi) && sandbox_runtime_generation(object) == Some(generation) {
+                let bootstrap_uid = self
+                    .wait_for_vm_bootstrap(&namespace, &cr_name, &cr_uid)
+                    .await?;
+                self.complete_sandbox_runtime_bootstrap(lookup_api, object)
+                    .await;
+                return Ok(kubernetes_runtime_identity(&namespace, &cr_uid, &bootstrap_uid));
+            }
+            match vmis.delete(&cr_name, &DeleteParams::default()).await {
+                Ok(_) => {}
+                Err(KubeError::Api(error)) if error.code == 404 => {}
+                Err(error) => return Err(KubernetesDriverError::from_kube(error)),
+            }
+        }
+        patch_dynamic_object_with_resource_version_retry(&lookup_api.api, &cr_name, |version| {
+            let mut patch = sandbox_operating_state_patch(&lookup_api.resource.version, version, true);
+            patch["metadata"]["annotations"] = serde_json::json!({
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING: "true",
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_STARTED_AT: openshell_core::time::now_ms().to_string(),
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION: "restart",
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE: SandboxRuntimeBootstrapPhase::Preparing.as_str(),
+                ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_SESSION: launch_authentication.supervisor.session_id.to_string(),
+                ANNOTATION_SANDBOX_RUNTIME_GENERATION: generation,
+            });
+            patch
+        })
+        .await?;
+        let bootstrap_uid = self
+            .wait_for_vm_bootstrap(&namespace, &cr_name, &cr_uid)
+            .await?;
+        patch_dynamic_object_with_resource_version_retry(&lookup_api.api, &cr_name, |version| {
+            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
+        })
+        .await?;
+        let refreshed = lookup_api
+            .api
+            .get(&cr_name)
+            .await
+            .map_err(KubernetesDriverError::from_kube)?;
+        self.complete_sandbox_runtime_bootstrap(lookup_api, &refreshed)
+            .await;
+        Ok(kubernetes_runtime_identity(&namespace, &cr_uid, &bootstrap_uid))
+    }
+
+    async fn wait_for_vm_bootstrap(
+        &self,
+        namespace: &str,
+        cr_name: &str,
+        cr_uid: &str,
+    ) -> Result<String, KubernetesDriverError> {
+        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+        let vmis = vm_instance_api(self.client.clone(), namespace);
+        let bootstrap_name = vm_bootstrap_pod_name(cr_name);
+        let deadline = tokio::time::Instant::now() + Duration::from_mins(5);
+        loop {
+            if let Some(pod) = pods
+                .get_opt(&bootstrap_name)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?
+            {
+                let owned = pod
+                    .metadata
+                    .owner_references
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|owner| {
+                        owner.controller == Some(true)
+                            && owner.kind == SANDBOX_KIND
+                            && owner.uid == cr_uid
+                    });
+                if !owned {
+                    return Err(KubernetesDriverError::Precondition(format!(
+                        "VM bootstrap Pod {bootstrap_name} is not controlled by the created Sandbox UID"
+                    )));
+                }
+                if pod_ready(&pod) {
+                    if let Some(vmi) = vmis
+                        .get_opt(cr_name)
+                        .await
+                        .map_err(KubernetesDriverError::from_kube)?
+                    {
+                        if vm_instance_ready(&vmi) {
+                            return pod.metadata.uid.clone().ok_or_else(|| {
+                                KubernetesDriverError::Message(
+                                    "VM bootstrap Pod has no UID".to_string(),
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(KubernetesDriverError::Message(format!(
+                    "timed out waiting for VM bootstrap Pod {bootstrap_name} and VMI {cr_name} to become ready"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments, clippy::similar_names)]
     async fn create_sandbox_runtime_companions(
         &self,
@@ -3725,6 +3883,11 @@ runtime_backend: &self.config.runtime_backend,
         main_process_spec: &str,
         log_level: &str,
     ) -> Result<String, KubernetesDriverError> {
+        if self.config.is_vm_backend() {
+            return self
+                .create_vm_sandbox_runtime_companions(namespace, cr_name, sandbox_api, sandbox_cr)
+                .await;
+        }
         let staged = self.read_staged_bootstrap_material().await?;
         let launch_authentication = sandbox
             .spec
@@ -4972,6 +5135,16 @@ runtime_backend: &self.config.runtime_backend,
             .map_err(KubernetesDriverError::from_kube)?
             .items;
         let mut object = select_expected_sandbox_runtime(objects, &expected_runtime_identity)?;
+        if self.config.is_vm_backend() {
+            return self
+                .start_vm_sandbox_runtime_generation(
+                    &object,
+                    &lookup_api,
+                    generation.as_str(),
+                    &launch_authentication,
+                )
+                .await;
+        }
         self.admit_stored_resources(&object)
             .await
             .map_err(admission_error)?;
@@ -5758,6 +5931,20 @@ runtime_backend: &self.config.runtime_backend,
                 continue;
             }
             let object = refreshed;
+            if self.config.is_vm_backend() {
+                if sandbox_runtime_bootstrap_in_progress(&object) {
+                    if sandbox_runtime_bootstrap_is_ready_to_complete(&object) {
+                        self.complete_sandbox_runtime_bootstrap(&lookup_api, &object)
+                            .await;
+                    } else {
+                        self.reap_stale_sandbox_runtime_bootstrap(&lookup_api, &object)
+                            .await;
+                    }
+                }
+                // VM readiness is owned by the agent-sandbox controller and
+                // KubeVirt; there is no supervisor or workload Pod to reconcile.
+                continue;
+            }
             if let Err(error) = self.admit_stored_resources(&object).await {
                 warn!(%sandbox_id, reason = %error.message(), "Sandbox resource admission revalidation failed");
                 if error.code() == tonic::Code::FailedPrecondition {
@@ -7550,6 +7737,59 @@ fn sandbox_annotations(sandbox: &Sandbox) -> BTreeMap<String, String> {
     annotations
 }
 
+fn vm_bootstrap_pod_name(cr_name: &str) -> String {
+    format!("{cr_name}-openshell-bootstrap")
+}
+
+fn vm_instance_api(client: Client, namespace: &str) -> Api<DynamicObject> {
+    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+        "kubevirt.io",
+        "v1",
+        "VirtualMachineInstance",
+    ));
+    Api::namespaced_with(client, namespace, &resource)
+}
+
+fn vm_instance_ready(object: &DynamicObject) -> bool {
+    if object.data.pointer("/status/phase").and_then(serde_json::Value::as_str)
+        != Some("Running")
+    {
+        return false;
+    }
+    let has_ip = object
+        .data
+        .pointer("/status/podIPs")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|addresses| !addresses.is_empty());
+    has_ip
+        && object
+            .data
+            .pointer("/status/conditions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition.get("type").and_then(serde_json::Value::as_str) == Some("Ready")
+                        && condition.get("status").and_then(serde_json::Value::as_str)
+                            == Some("True")
+                })
+            })
+}
+
+fn pod_ready(pod: &Pod) -> bool {
+    let Some(status) = pod.status.as_ref() else {
+        return false;
+    };
+    if status.phase.as_deref() != Some("Running") {
+        return false;
+    }
+    status
+        .conditions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+}
+
 fn kubernetes_runtime_identity(namespace: &str, resource_uid: &str, pod_uid: &str) -> String {
     format!("kubernetes://{namespace}/{resource_uid}/{pod_uid}")
 }
@@ -7706,7 +7946,11 @@ fn pod_sandbox_id(pod: &Pod) -> Result<String, tonic::Status> {
     pod.metadata
         .annotations
         .as_ref()
-        .and_then(|annotations| annotations.get(LABEL_SANDBOX_ID))
+        .and_then(|annotations| {
+            annotations
+                .get(LABEL_SANDBOX_ID)
+                .or_else(|| annotations.get("openshell.io/sandbox-id"))
+        })
         .filter(|value| !value.is_empty())
         .cloned()
         .ok_or_else(|| tonic::Status::permission_denied("pod is not bound to a sandbox identity"))
@@ -13628,6 +13872,51 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn vm_bootstrap_pod_name_uses_agent_sandbox_suffix() {
+        assert_eq!(
+            vm_bootstrap_pod_name("os-sbx-v1-example"),
+            "os-sbx-v1-example-openshell-bootstrap"
+        );
+    }
+
+    #[test]
+    fn vm_instance_ready_requires_running_ready_and_ip() {
+        let mut object = DynamicObject::new(
+            "vm-1",
+            &ApiResource::from_gvk(&GroupVersionKind::gvk(
+                "kubevirt.io",
+                "v1",
+                "VirtualMachineInstance",
+            )),
+        );
+        object.data = serde_json::json!({
+            "status": {
+                "phase": "Running",
+                "podIPs": ["10.42.0.10"],
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        });
+        assert!(vm_instance_ready(&object));
+        object.data["status"]["podIPs"] = serde_json::json!([]);
+        assert!(!vm_instance_ready(&object));
+    }
+
+    #[test]
+    fn vm_bootstrap_pod_sandbox_id_accepts_agent_sandbox_annotation() {
+        let pod = Pod {
+            metadata: ObjectMeta {
+                annotations: Some(BTreeMap::from([(
+                    "openshell.io/sandbox-id".to_string(),
+                    "sandbox-vm-1".to_string(),
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(pod_sandbox_id(&pod).unwrap(), "sandbox-vm-1");
     }
 
     #[test]
