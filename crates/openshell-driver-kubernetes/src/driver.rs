@@ -10071,13 +10071,21 @@ fn sandbox_to_k8s_spec_vm(
     volumes.push(serde_json::json!({
         "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
         "secret": {
-            "secretName": params.sandbox_secret_name
+            "secretName": params.sandbox_secret_name,
+            "items": [
+                {"key": "boundary.json", "path": "boundary.json", "mode": 292},
+                {"key": "tls.crt", "path": "tls.crt", "mode": 292},
+                {"key": "tls.key", "path": "tls.key", "mode": 292}
+            ]
         }
     }));
     volumes.push(serde_json::json!({
         "name": SANDBOX_POD_IDENTITY_VOLUME_NAME,
         "secret": {
-            "secretName": format!("{}-openshell-pod-identity", params.kube_name)
+            "secretName": format!("{}-openshell-pod-identity", params.kube_name),
+            "items": [
+                {"key": "uid", "path": "uid", "mode": 292}
+            ]
         }
     }));
     if tls_enabled {
