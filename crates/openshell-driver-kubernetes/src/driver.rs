@@ -4602,6 +4602,11 @@ runtime_backend: &self.config.runtime_backend,
                 },
             ),
         };
+        let state_root = if self.config.is_vm_backend() {
+            "/run/.openshell"
+        } else {
+            "/.openshell"
+        };
         let provisioned = KubernetesSandboxRuntimeBoundarySpec {
             boundary_id: sandbox_id.to_string(),
             generation: launch_authentication
@@ -4616,14 +4621,18 @@ runtime_backend: &self.config.runtime_backend,
             namespace_uid,
             sandbox_resource_uid: cr_uid.to_string(),
             workload_pod_uid: workload_pod_uid.clone(),
-            workload_pod_uid_path: PathBuf::from(SANDBOX_POD_UID_PATH),
+            workload_pod_uid_path: PathBuf::from(format!("{state_root}/pod-identity/uid")),
             supervisor: supervisor_claim,
             egress_policy_uid: fence_uid,
             egress_policy_resource_version: fence_resource_version,
             control_path,
             sandbox_tls: SandboxTlsServerConfig {
-                certificate_chain_path: PathBuf::from(BOUNDARY_CERTIFICATE_PATH),
-                private_key_path: PathBuf::from(BOUNDARY_PRIVATE_KEY_PATH),
+                certificate_chain_path: PathBuf::from(format!(
+                    "{state_root}/state/bootstrap/tls.crt"
+                )),
+                private_key_path: PathBuf::from(format!(
+                    "{state_root}/state/bootstrap/tls.key"
+                )),
             },
             supervisor_tls: SandboxTlsClientConfig {
                 server_name: tls.server_name.clone(),
@@ -10025,12 +10034,12 @@ fn sandbox_to_k8s_spec_vm(
     }
     volume_mounts.push(serde_json::json!({
         "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
-        "mountPath": "/.openshell/state/bootstrap",
+        "mountPath": "/run/.openshell/state/bootstrap",
         "readOnly": true
     }));
     volume_mounts.push(serde_json::json!({
         "name": SANDBOX_POD_IDENTITY_VOLUME_NAME,
-        "mountPath": SANDBOX_POD_IDENTITY_MOUNT_PATH,
+        "mountPath": "/run/.openshell/pod-identity",
         "readOnly": true
     }));
     if params.workspace_persistence || !params.workspace_pvc.is_empty() {
