@@ -406,6 +406,7 @@ fn sandbox_runtime_control_connection(
 }
 
 /// Operator-provided bootstrap bytes read once per runtime generation.
+#[derive(Clone)]
 struct StagedBootstrapMaterial {
     upstream_proxy_ca_bundle: Option<Vec<u8>>,
     client_tls: Option<ClientTlsMaterial>,
@@ -3943,10 +3944,11 @@ runtime_backend: &self.config.runtime_backend,
                 immutable: Some(true),
                 ..Default::default()
             };
-            Api::<Secret>::namespaced(self.client.clone(), namespace)
-                .create(&PostParams::default(), &identity_secret)
-                .await
-                .map_err(KubernetesDriverError::from_kube)?;
+            create_secret_if_missing(
+                &Api::<Secret>::namespaced(self.client.clone(), namespace),
+                &identity_secret,
+            )
+            .await?;
         }
         // Release the Sandbox CR only far enough for the controller to create
         // the workload Pod. The Pod remains unschedulable because its template
@@ -3974,14 +3976,31 @@ runtime_backend: &self.config.runtime_backend,
                 &supervisor,
                 agent_uid,
                 agent_gid,
-                child_env,
+                child_env.clone(),
                 &launch_authentication,
-                staged,
+                staged.clone(),
+                true,
             )
             .await?;
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
                 sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
             })
+            .await?;
+            self.install_sandbox_runtime_generation(
+                namespace,
+                cr_name,
+                sandbox_api,
+                &sandbox.id,
+                cr_uid,
+                names,
+                &supervisor,
+                agent_uid,
+                agent_gid,
+                child_env,
+                &launch_authentication,
+                staged,
+                false,
+            )
             .await?;
         } else {
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
@@ -4001,6 +4020,7 @@ runtime_backend: &self.config.runtime_backend,
                 child_env,
                 &launch_authentication,
                 staged,
+                false,
             )
             .await?;
         }
@@ -4431,6 +4451,7 @@ runtime_backend: &self.config.runtime_backend,
         child_env: std::collections::HashMap<String, String>,
         launch_authentication: &openshell_core::jwt::SandboxLaunchAuthentication,
         staged: StagedBootstrapMaterial,
+        provision_only: bool,
     ) -> Result<(), KubernetesDriverError> {
         let namespace_uid = Api::<Namespace>::all(self.client.clone())
             .get(namespace)
@@ -4631,10 +4652,11 @@ runtime_backend: &self.config.runtime_backend,
             tls.private_key_pem.into_bytes(),
             workload_owner.clone(),
         );
-        Api::<Secret>::namespaced(self.client.clone(), namespace)
-            .create(&PostParams::default(), &sandbox_secret)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
+        create_secret_if_missing(
+            &Api::<Secret>::namespaced(self.client.clone(), namespace),
+            &sandbox_secret,
+        )
+        .await?;
         if matches!(target, GenerationLaunchTarget::Shared { .. }) {
             self.create_generation_image_pull_secrets(
                 namespace,
@@ -4669,6 +4691,9 @@ runtime_backend: &self.config.runtime_backend,
         {
             release_bootstrap_gate(&pods, &generation.workload_pod_name).await?;
             tokio::spawn(Box::pin(self.clone().launch_on_scheduled_node(generation)));
+            return Ok(());
+        }
+        if provision_only {
             return Ok(());
         }
         Box::pin(self.launch_sandbox_runtime_generation(generation, None, None)).await
@@ -4899,10 +4924,8 @@ runtime_backend: &self.config.runtime_backend,
                     staged.client_tls,
                     supervisor_owner.clone(),
                 );
-                secrets
-                    .create(&PostParams::default(), &supervisor_secret)
-                    .await
-                    .map_err(KubernetesDriverError::from_kube)?;
+                create_secret_if_missing(&secrets, &supervisor_secret)
+                    .await?;
                 self.create_generation_image_pull_secrets(
                     namespace,
                     names,
@@ -5508,6 +5531,7 @@ runtime_backend: &self.config.runtime_backend,
                 child_env,
                 &launch_authentication,
                 staged,
+                false,
             )
             .await?;
             Ok(supervisor)
@@ -7773,6 +7797,27 @@ fn sandbox_annotations(sandbox: &Sandbox) -> BTreeMap<String, String> {
         sandbox.workspace.clone(),
     );
     annotations
+}
+
+async fn create_secret_if_missing(
+    api: &Api<Secret>,
+    secret: &Secret,
+) -> Result<(), KubernetesDriverError> {
+    let name = secret.metadata.name.as_deref().ok_or_else(|| {
+        KubernetesDriverError::Message("Secret has no name".to_string())
+    })?;
+    if api
+        .get_opt(name)
+        .await
+        .map_err(KubernetesDriverError::from_kube)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    api.create(&PostParams::default(), secret)
+        .await
+        .map_err(KubernetesDriverError::from_kube)?;
+    Ok(())
 }
 
 fn vm_bootstrap_pod_name(cr_name: &str) -> String {
