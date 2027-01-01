@@ -3952,11 +3952,6 @@ runtime_backend: &self.config.runtime_backend,
         // the workload Pod. The Pod remains unschedulable because its template
         // carries the OpenShell scheduling gate and references a Secret that
         // does not exist yet.
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
-            sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
-        })
-        .await?;
-
         let mut child_env = sandbox
             .spec
             .as_ref()
@@ -3968,21 +3963,47 @@ runtime_backend: &self.config.runtime_backend,
             child_env.extend(spec.environment.clone());
         }
         child_env.retain(|name, _| !name.starts_with("OPENSHELL_"));
-        self.install_sandbox_runtime_generation(
-            namespace,
-            cr_name,
-            sandbox_api,
-            &sandbox.id,
-            cr_uid,
-            names,
-            &supervisor,
-            agent_uid,
-            agent_gid,
-            child_env,
-            &launch_authentication,
-            staged,
-        )
-        .await?;
+        if self.config.is_vm_backend() {
+            self.install_sandbox_runtime_generation(
+                namespace,
+                cr_name,
+                sandbox_api,
+                &sandbox.id,
+                cr_uid,
+                names,
+                &supervisor,
+                agent_uid,
+                agent_gid,
+                child_env,
+                &launch_authentication,
+                staged,
+            )
+            .await?;
+            patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+                sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
+            })
+            .await?;
+        } else {
+            patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
+                sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
+            })
+            .await?;
+            self.install_sandbox_runtime_generation(
+                namespace,
+                cr_name,
+                sandbox_api,
+                &sandbox.id,
+                cr_uid,
+                names,
+                &supervisor,
+                agent_uid,
+                agent_gid,
+                child_env,
+                &launch_authentication,
+                staged,
+            )
+            .await?;
+        }
         // Return while the CR remains explicitly bootstrapping. The gateway
         // can now commit the sandbox configuration required by a policy-less
         // control process without deadlocking behind this driver call. Only
@@ -4459,8 +4480,6 @@ runtime_backend: &self.config.runtime_backend,
             .map_err(KubernetesDriverError::from_kube)?;
         let (workload_pod_uid, workload_pod_name, workload_owner) =
             if self.config.is_vm_backend() {
-                self.wait_for_vm_bootstrap(namespace, cr_name, cr_uid)
-                    .await?;
                 (
                     cr_uid.to_string(),
                     cr_name.to_string(),
