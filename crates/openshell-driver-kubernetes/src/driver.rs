@@ -10070,7 +10070,8 @@ fn sandbox_to_k8s_spec_vm(
     let pod_template = serde_json::json!({
         "metadata": {
             "annotations": {
-                "openshell.io/sandbox-id": params.sandbox_id
+                "openshell.io/sandbox-id": params.sandbox_id,
+                "openshell.io/vsock": "true"
             },
             "labels": {
                 BOUNDARY_PAIR_LABEL: crate::sandbox_runtime::pair_label_value(params.sandbox_id),
