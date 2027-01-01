@@ -7803,21 +7803,11 @@ async fn create_secret_if_missing(
     api: &Api<Secret>,
     secret: &Secret,
 ) -> Result<(), KubernetesDriverError> {
-    let name = secret.metadata.name.as_deref().ok_or_else(|| {
-        KubernetesDriverError::Message("Secret has no name".to_string())
-    })?;
-    if api
-        .get_opt(name)
-        .await
-        .map_err(KubernetesDriverError::from_kube)?
-        .is_some()
-    {
-        return Ok(());
+    match api.create(&PostParams::default(), secret).await {
+        Ok(_) => Ok(()),
+        Err(KubeError::Api(error)) if error.code == 409 => Ok(()),
+        Err(error) => Err(KubernetesDriverError::from_kube(error)),
     }
-    api.create(&PostParams::default(), secret)
-        .await
-        .map_err(KubernetesDriverError::from_kube)?;
-    Ok(())
 }
 
 fn vm_bootstrap_pod_name(cr_name: &str) -> String {
