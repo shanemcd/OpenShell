@@ -3298,8 +3298,11 @@ fn accept_vm_configuration(sandbox: &mut Sandbox) {
     admission.state = openshell_core::proto::ConfigurationAdmissionState::Accepted as i32;
     admission.error.clear();
     status.configuration_activated = Some(true);
+    status.provisioning = None;
     status.phase = SandboxPhase::Ready as i32;
-    status.conditions.retain(|condition| condition.r#type != "Ready");
+    status.conditions.retain(|condition| {
+        condition.r#type != "Ready" && condition.r#type != "Bootstrapping"
+    });
     status.conditions.push(SandboxCondition {
         r#type: "Ready".to_string(),
         status: "True".to_string(),
