@@ -10021,22 +10021,19 @@ fn sandbox_to_k8s_spec_vm(
     let mut volumes = vec![serde_json::json!({
         "name": SERVICE_ACCOUNT_TOKEN_VOLUME_NAME,
         "secret": {
-            "secretName": sa_secret_name,
-            "defaultMode": 0o400
+            "secretName": sa_secret_name
         }
     })];
     volumes.push(serde_json::json!({
         "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
         "secret": {
-            "secretName": params.sandbox_secret_name,
-            "defaultMode": 0o440
+            "secretName": params.sandbox_secret_name
         }
     }));
     volumes.push(serde_json::json!({
         "name": SANDBOX_POD_IDENTITY_VOLUME_NAME,
         "secret": {
-            "secretName": format!("{}-openshell-pod-identity", params.kube_name),
-            "defaultMode": 0o440
+            "secretName": format!("{}-openshell-pod-identity", params.kube_name)
         }
     }));
     if tls_enabled {
@@ -10044,8 +10041,7 @@ fn sandbox_to_k8s_spec_vm(
         volumes.push(serde_json::json!({
             "name": CLIENT_TLS_VOLUME_NAME,
             "secret": {
-                "secretName": params.client_tls_secret_name,
-                "defaultMode": 0o400
+                "secretName": params.client_tls_secret_name
             }
         }));
     }
