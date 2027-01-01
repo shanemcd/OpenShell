@@ -7758,23 +7758,16 @@ fn vm_instance_ready(object: &DynamicObject) -> bool {
     {
         return false;
     }
-    let has_ip = object
+    object
         .data
-        .pointer("/status/podIPs")
+        .pointer("/status/conditions")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|addresses| !addresses.is_empty());
-    has_ip
-        && object
-            .data
-            .pointer("/status/conditions")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|conditions| {
-                conditions.iter().any(|condition| {
-                    condition.get("type").and_then(serde_json::Value::as_str) == Some("Ready")
-                        && condition.get("status").and_then(serde_json::Value::as_str)
-                            == Some("True")
-                })
+        .is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition.get("type").and_then(serde_json::Value::as_str) == Some("Ready")
+                    && condition.get("status").and_then(serde_json::Value::as_str) == Some("True")
             })
+        })
 }
 
 fn pod_ready(pod: &Pod) -> bool {
@@ -13887,7 +13880,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_instance_ready_requires_running_ready_and_ip() {
+    fn vm_instance_ready_requires_running_and_ready_condition() {
         let mut object = DynamicObject::new(
             "vm-1",
             &ApiResource::from_gvk(&GroupVersionKind::gvk(
@@ -13904,7 +13897,7 @@ mod tests {
             }
         });
         assert!(vm_instance_ready(&object));
-        object.data["status"]["podIPs"] = serde_json::json!([]);
+        object.data["status"]["phase"] = serde_json::json!("Pending");
         assert!(!vm_instance_ready(&object));
     }
 
