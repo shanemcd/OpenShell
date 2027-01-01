@@ -158,6 +158,7 @@ fn request<T>(message: T) -> Request<T> {
 fn reference(runtime: &str) -> Result<WorkloadReference, TokenGrantFailure> {
     let parts: Vec<_> = runtime
         .strip_prefix("kubernetes://")
+        .or_else(|| runtime.strip_prefix("virtualmachine://"))
         .ok_or_else(configuration_failure)?
         .split('/')
         .collect();

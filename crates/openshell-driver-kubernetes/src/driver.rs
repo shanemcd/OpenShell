@@ -1633,14 +1633,20 @@ impl KubernetesComputeDriver {
         } else {
             None
         };
+        let is_vm = sandbox
+            .data
+            .pointer("/spec/runtimeBackend")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|backend| backend.eq_ignore_ascii_case("VirtualMachine"));
+        let runtime_identity = if is_vm {
+            vm_runtime_identity(&identity.namespace, resource_uid, &identity.pod_uid)
+        } else {
+            kubernetes_runtime_identity(&identity.namespace, resource_uid, &identity.pod_uid)
+        };
         Ok(
             openshell_core::proto::compute::v1::AuthenticateSandboxResponse {
                 sandbox_id,
-                runtime_identity: kubernetes_runtime_identity(
-                    &identity.namespace,
-                    resource_uid,
-                    &identity.pod_uid,
-                ),
+                runtime_identity,
                 supervisor_registration: None,
                 application_endpoint,
             },
@@ -3741,7 +3747,7 @@ runtime_backend: &self.config.runtime_backend,
             .map_err(KubernetesDriverError::from_kube)?;
         self.complete_sandbox_runtime_bootstrap(sandbox_api, &object)
             .await;
-        Ok(kubernetes_runtime_identity(namespace, cr_uid, &bootstrap_uid))
+        Ok(vm_runtime_identity(namespace, cr_uid, &bootstrap_uid))
     }
 
     async fn start_vm_sandbox_runtime_generation(
@@ -3774,7 +3780,7 @@ runtime_backend: &self.config.runtime_backend,
                     .await?;
                 self.complete_sandbox_runtime_bootstrap(lookup_api, object)
                     .await;
-                return Ok(kubernetes_runtime_identity(&namespace, &cr_uid, &bootstrap_uid));
+                return Ok(vm_runtime_identity(&namespace, &cr_uid, &bootstrap_uid));
             }
             match vmis.delete(&cr_name, &DeleteParams::default()).await {
                 Ok(_) => {}
@@ -3809,7 +3815,7 @@ runtime_backend: &self.config.runtime_backend,
             .map_err(KubernetesDriverError::from_kube)?;
         self.complete_sandbox_runtime_bootstrap(lookup_api, &refreshed)
             .await;
-        Ok(kubernetes_runtime_identity(&namespace, &cr_uid, &bootstrap_uid))
+        Ok(vm_runtime_identity(&namespace, &cr_uid, &bootstrap_uid))
     }
 
     async fn wait_for_vm_bootstrap(
@@ -7785,6 +7791,10 @@ fn pod_ready(pod: &Pod) -> bool {
         .any(|condition| condition.type_ == "Ready" && condition.status == "True")
 }
 
+fn vm_runtime_identity(namespace: &str, resource_uid: &str, pod_uid: &str) -> String {
+    format!("virtualmachine://{namespace}/{resource_uid}/{pod_uid}")
+}
+
 fn kubernetes_runtime_identity(namespace: &str, resource_uid: &str, pod_uid: &str) -> String {
     format!("kubernetes://{namespace}/{resource_uid}/{pod_uid}")
 }
@@ -7798,7 +7808,10 @@ struct KubernetesRuntimeIdentity {
 fn parse_kubernetes_runtime_identity(
     encoded: &str,
 ) -> Result<KubernetesRuntimeIdentity, KubernetesDriverError> {
-    let value = encoded.strip_prefix("kubernetes://").ok_or_else(|| {
+    let value = encoded
+        .strip_prefix("kubernetes://")
+        .or_else(|| encoded.strip_prefix("virtualmachine://"))
+        .ok_or_else(|| {
         KubernetesDriverError::Precondition(
             "persisted runtime identity is missing or is not a Kubernetes identity".to_string(),
         )

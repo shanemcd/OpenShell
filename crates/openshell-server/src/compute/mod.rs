@@ -3338,6 +3338,12 @@ fn accept_vm_configuration(sandbox: &mut Sandbox) {
                                 COMPUTE_RUNTIME_IDENTITY_ANNOTATION.to_string(),
                                 runtime_identity.clone(),
                             );
+                            if runtime_identity.starts_with("virtualmachine://") {
+                                metadata.annotations.insert(
+                                    "internal.openshell.ai/runtime-backend".to_string(),
+                                    "VirtualMachine".to_string(),
+                                );
+                            }
                         }
                         // The legacy VM supervisor uses env-based policy and does
                         // not emit the newer configuration-admission report. The
@@ -8841,6 +8847,14 @@ fn public_status_from_driver(
 }
 
 fn sandbox_is_vm_backend(sandbox: &Sandbox) -> bool {
+    if sandbox
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.annotations.get("internal.openshell.ai/runtime-backend"))
+        .is_some_and(|backend| backend.eq_ignore_ascii_case("VirtualMachine"))
+    {
+        return true;
+    }
     let Some(config) = sandbox
         .spec
         .as_ref()
