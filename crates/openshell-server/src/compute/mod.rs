@@ -3284,37 +3284,7 @@ impl ComputeRuntime {
     }
 
 fn is_vm_backend(sandbox: &Sandbox) -> bool {
-    let Some(config) = sandbox
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.template.as_ref())
-        .and_then(|template| template.driver_config.as_ref())
-    else {
-        return false;
-    };
-    fn string_value(value: &prost_types::Value) -> Option<&str> {
-        match value.kind.as_ref() {
-            Some(prost_types::value::Kind::StringValue(value)) => Some(value.as_str()),
-            _ => None,
-        }
-    }
-    fn nested_string_value<'a>(value: &'a prost_types::Value, key: &str) -> Option<&'a str> {
-        let Some(prost_types::value::Kind::StructValue(inner)) = value.kind.as_ref() else {
-            return None;
-        };
-        inner.fields.get(key).and_then(string_value)
-    }
-    config
-        .fields
-        .get("runtime_backend")
-        .and_then(string_value)
-        .or_else(|| {
-            config
-                .fields
-                .get("kubernetes")
-                .and_then(|value| nested_string_value(value, "runtime_backend"))
-        })
-        .is_some_and(|value| value.eq_ignore_ascii_case("VirtualMachine"))
+    sandbox_is_vm_backend(sandbox)
 }
 
 fn accept_vm_configuration(sandbox: &mut Sandbox) {
@@ -8870,6 +8840,40 @@ fn public_status_from_driver(
     }
 }
 
+fn sandbox_is_vm_backend(sandbox: &Sandbox) -> bool {
+    let Some(config) = sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.template.as_ref())
+        .and_then(|template| template.driver_config.as_ref())
+    else {
+        return false;
+    };
+    fn string_value(value: &prost_types::Value) -> Option<&str> {
+        match value.kind.as_ref() {
+            Some(prost_types::value::Kind::StringValue(value)) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+    fn nested_string_value<'a>(value: &'a prost_types::Value, key: &str) -> Option<&'a str> {
+        let Some(prost_types::value::Kind::StructValue(inner)) = value.kind.as_ref() else {
+            return None;
+        };
+        inner.fields.get(key).and_then(string_value)
+    }
+    config
+        .fields
+        .get("runtime_backend")
+        .and_then(string_value)
+        .or_else(|| {
+            config
+                .fields
+                .get("kubernetes")
+                .and_then(|value| nested_string_value(value, "runtime_backend"))
+        })
+        .is_some_and(|value| value.eq_ignore_ascii_case("VirtualMachine"))
+}
+
 fn apply_driver_snapshot(
     sandbox: &mut Sandbox,
     incoming: &DriverSandbox,
@@ -8937,7 +8941,7 @@ fn apply_driver_snapshot(
             let composed = ComposedPhase::new(
                 incoming_status,
                 session_connected,
-                driver_reports_runtime_readiness,
+                driver_reports_runtime_readiness || sandbox_is_vm_backend(sandbox),
             );
             let mut status = Some(public_status_from_driver(
                 incoming_status,
