@@ -29,6 +29,7 @@ use crate::shared_supervisor::{
     supervisor_placement,
 };
 use futures::{Stream, StreamExt, TryStreamExt};
+use k8s_openapi::ByteString;
 use k8s_openapi::api::authentication::v1::{
     TokenReview, TokenReviewSpec, TokenReviewStatus, UserInfo,
 };
@@ -3041,7 +3042,7 @@ workspace: &sandbox.workspace,
             sandbox_uid: resolved_user_id,
             sandbox_gid: resolved_group_id,
             boundary_port: self.config.sandbox_runtime.boundary_port,
-            sandbox_secret_name: &generation,
+            sandbox_secret_name: &proxy_names.sandbox_secret,
 runtime_backend: &self.config.runtime_backend,
             sandbox_command: &self.config.sandbox_command,
         };
@@ -3050,10 +3051,8 @@ runtime_backend: &self.config.runtime_backend,
         if let Some(affinity) = self.node_supervisor_affinity().await? {
             data["spec"]["podTemplate"]["spec"]["affinity"] = affinity;
         }
-        if !self.config.is_vm_backend() {
-            self.create_sandbox_runtime_fence(&target_namespace, &proxy_names)
-                .await?;
-        }
+        self.create_sandbox_runtime_fence(&target_namespace, &proxy_names)
+            .await?;
         // A missing bootstrap Secret keeps both pods inert as defense in
         // depth, but the CR is also created suspended so the controller
         // never races an unfenced workload into execution.
@@ -3719,37 +3718,6 @@ runtime_backend: &self.config.runtime_backend,
         Ok(())
     }
 
-    async fn create_vm_sandbox_runtime_companions(
-        &self,
-        namespace: &str,
-        cr_name: &str,
-        sandbox_api: &AgentSandboxApi,
-        sandbox_cr: &DynamicObject,
-    ) -> Result<String, KubernetesDriverError> {
-        let cr_uid = sandbox_cr.metadata.uid.as_deref().ok_or_else(|| {
-            KubernetesDriverError::Message("created Sandbox CR has no UID".to_string())
-        })?;
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
-            sandbox_operating_state_patch(&sandbox_api.resource.version, version, true)
-        })
-        .await?;
-        let bootstrap_uid = self
-            .wait_for_vm_bootstrap(namespace, cr_name, cr_uid)
-            .await?;
-        patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, |version| {
-            sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
-        })
-        .await?;
-        let object = sandbox_api
-            .api
-            .get(cr_name)
-            .await
-            .map_err(KubernetesDriverError::from_kube)?;
-        self.complete_sandbox_runtime_bootstrap(sandbox_api, &object)
-            .await;
-        Ok(vm_runtime_identity(namespace, cr_uid, &bootstrap_uid))
-    }
-
     async fn start_vm_sandbox_runtime_generation(
         &self,
         object: &DynamicObject,
@@ -3891,11 +3859,6 @@ runtime_backend: &self.config.runtime_backend,
         main_process_spec: &str,
         log_level: &str,
     ) -> Result<String, KubernetesDriverError> {
-        if self.config.is_vm_backend() {
-            return self
-                .create_vm_sandbox_runtime_companions(namespace, cr_name, sandbox_api, sandbox_cr)
-                .await;
-        }
         let staged = self.read_staged_bootstrap_material().await?;
         let launch_authentication = sandbox
             .spec
@@ -3939,7 +3902,7 @@ runtime_backend: &self.config.runtime_backend,
                         names,
                         &sandbox.id,
                         &sandbox.name,
-                        dependent_owner,
+                        dependent_owner.clone(),
                         agent_uid,
                         agent_gid,
                         main_process_spec,
@@ -3960,6 +3923,31 @@ runtime_backend: &self.config.runtime_backend,
             },
         };
 
+        if self.config.is_vm_backend() {
+            let identity_secret = Secret {
+                metadata: ObjectMeta {
+                    name: Some(format!("{}-openshell-pod-identity", cr_name)),
+                    namespace: Some(namespace.to_string()),
+                    owner_references: Some(vec![dependent_owner.clone()]),
+                    labels: Some(BTreeMap::from([
+                        ("openshell.ai/managed-by".to_string(), "openshell".to_string()),
+                        ("openshell.ai/sandbox-id".to_string(), sandbox.id.clone()),
+                        ("openshell.ai/component".to_string(), "pod-identity".to_string()),
+                    ])),
+                    ..Default::default()
+                },
+                data: Some(BTreeMap::from([(
+                    "uid".to_string(),
+                    ByteString(cr_uid.as_bytes().to_vec()),
+                )])),
+                immutable: Some(true),
+                ..Default::default()
+            };
+            Api::<Secret>::namespaced(self.client.clone(), namespace)
+                .create(&PostParams::default(), &identity_secret)
+                .await
+                .map_err(KubernetesDriverError::from_kube)?;
+        }
         // Release the Sandbox CR only far enough for the controller to create
         // the workload Pod. The Pod remains unschedulable because its template
         // carries the OpenShell scheduling gate and references a Secret that
@@ -4001,6 +3989,12 @@ runtime_backend: &self.config.runtime_backend,
         // boundary PID 1 is running at this point; the agent process cannot
         // start until control attaches and confirms enforcement. Reconcile
         // removes the marker after the supervisor becomes ready.
+        if self.config.is_vm_backend() {
+            let bootstrap_uid = self
+                .wait_for_vm_bootstrap(namespace, cr_name, cr_uid)
+                .await?;
+            return Ok(vm_runtime_identity(namespace, cr_uid, &bootstrap_uid));
+        }
         Ok(kubernetes_runtime_identity(
             namespace,
             cr_uid,
@@ -4458,33 +4452,49 @@ runtime_backend: &self.config.runtime_backend,
             .await?;
 
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-        let workload_pod = self
-            .wait_for_bootstrap_workload_pod(&pods, cr_name, cr_uid)
-            .await?;
         let admission_object = sandbox_api
             .api
             .get(cr_name)
             .await
             .map_err(KubernetesDriverError::from_kube)?;
-        self.admit_stored_resources(&admission_object)
-            .await
-            .map_err(admission_error)?;
-        Self::validate_capability_free_workload_pod(
-            &workload_pod,
-            cr_uid,
-            sandbox_id,
-            agent_uid,
-            agent_gid,
-            &names.sandbox_secret,
-            self.config.trusted_sidecar.as_ref(),
-        )?;
-        let workload_pod_uid =
-            workload_pod.metadata.uid.clone().ok_or_else(|| {
-                KubernetesDriverError::Message("workload Pod has no UID".to_string())
-            })?;
-        let workload_pod_name = workload_pod.metadata.name.clone().ok_or_else(|| {
-            KubernetesDriverError::Message("workload Pod has no name".to_string())
-        })?;
+        let (workload_pod_uid, workload_pod_name, workload_owner) =
+            if self.config.is_vm_backend() {
+                self.wait_for_vm_bootstrap(namespace, cr_name, cr_uid)
+                    .await?;
+                (
+                    cr_uid.to_string(),
+                    cr_name.to_string(),
+                    sandbox_runtime_sandbox_owner_reference(
+                        cr_name,
+                        cr_uid,
+                        &sandbox_api.resource.api_version,
+                        false,
+                    ),
+                )
+            } else {
+                let workload_pod = self
+                    .wait_for_bootstrap_workload_pod(&pods, cr_name, cr_uid)
+                    .await?;
+                self.admit_stored_resources(&admission_object)
+                    .await
+                    .map_err(admission_error)?;
+                Self::validate_capability_free_workload_pod(
+                    &workload_pod,
+                    cr_uid,
+                    sandbox_id,
+                    agent_uid,
+                    agent_gid,
+                    &names.sandbox_secret,
+                    self.config.trusted_sidecar.as_ref(),
+                )?;
+                let uid = workload_pod.metadata.uid.clone().ok_or_else(|| {
+                    KubernetesDriverError::Message("workload Pod has no UID".to_string())
+                })?;
+                let name = workload_pod.metadata.name.clone().ok_or_else(|| {
+                    KubernetesDriverError::Message("workload Pod has no name".to_string())
+                })?;
+                (uid.clone(), name.clone(), runtime_pod_owner(&name, &uid))
+            };
         let mut annotations = serde_json::json!({
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: workload_pod_uid.clone(),
             ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_GATEWAY_GENERATION:
@@ -4590,7 +4600,6 @@ runtime_backend: &self.config.runtime_backend,
         }
         .provision()
         .map_err(|error| KubernetesDriverError::Message(error.to_string()))?;
-        let workload_owner = runtime_pod_owner(&workload_pod_name, &workload_pod_uid);
         let sandbox_secret = sandbox_bootstrap_secret(
             namespace,
             names,
@@ -4951,7 +4960,9 @@ runtime_backend: &self.config.runtime_backend,
             sandbox_runtime_bootstrap_phase_patch(version, SandboxRuntimeBootstrapPhase::Released)
         };
         if node_member.is_none() {
-            release_bootstrap_gate(&pods, &workload_pod_name).await?;
+            if !self.config.is_vm_backend() {
+                release_bootstrap_gate(&pods, &workload_pod_name).await?;
+            }
             patch_dynamic_object_with_resource_version_retry(&sandbox_api.api, cr_name, released)
                 .await?;
         } else {
@@ -9958,6 +9969,16 @@ fn sandbox_to_k8s_spec_vm(
             "readOnly": true
         }));
     }
+    volume_mounts.push(serde_json::json!({
+        "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
+        "mountPath": "/.openshell/state/bootstrap",
+        "readOnly": true
+    }));
+    volume_mounts.push(serde_json::json!({
+        "name": SANDBOX_POD_IDENTITY_VOLUME_NAME,
+        "mountPath": SANDBOX_POD_IDENTITY_MOUNT_PATH,
+        "readOnly": true
+    }));
     if params.workspace_persistence || !params.workspace_pvc.is_empty() {
         volume_mounts.push(serde_json::json!({
             "name": WORKSPACE_VOLUME_NAME,
@@ -9985,6 +10006,20 @@ fn sandbox_to_k8s_spec_vm(
             "defaultMode": 0o400
         }
     })];
+    volumes.push(serde_json::json!({
+        "name": SANDBOX_BOOTSTRAP_VOLUME_NAME,
+        "secret": {
+            "secretName": params.sandbox_secret_name,
+            "defaultMode": 0o440
+        }
+    }));
+    volumes.push(serde_json::json!({
+        "name": SANDBOX_POD_IDENTITY_VOLUME_NAME,
+        "secret": {
+            "secretName": format!("{}-openshell-pod-identity", params.kube_name),
+            "defaultMode": 0o440
+        }
+    }));
     if tls_enabled {
         // Combined-mode supervisor starts as root; mode 0400 matches the pod path.
         volumes.push(serde_json::json!({
@@ -10017,6 +10052,10 @@ fn sandbox_to_k8s_spec_vm(
         "metadata": {
             "annotations": {
                 "openshell.io/sandbox-id": params.sandbox_id
+            },
+            "labels": {
+                BOUNDARY_PAIR_LABEL: crate::sandbox_runtime::pair_label_value(params.sandbox_id),
+                BOUNDARY_ROLE_LABEL: "workload"
             }
         },
         "spec": pod_spec
