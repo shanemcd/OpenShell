@@ -8579,7 +8579,12 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         .clone()
         .unwrap_or_else(|| namespace.to_string());
     let (name, mut sandbox) = sandbox_from_object_with_bootstrap_state(namespace, &obj)?;
-    if !sandbox_id.is_empty() && sandbox_runtime_launch_failure(&obj).is_none() {
+    let vm_backend = obj
+        .data
+        .pointer("/spec/runtimeBackend")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|backend| backend.eq_ignore_ascii_case("VirtualMachine"));
+    if !vm_backend && !sandbox_id.is_empty() && sandbox_runtime_launch_failure(&obj).is_none() {
         let dependencies = Box::pin(generation_control_availability(
             client,
             shared,
