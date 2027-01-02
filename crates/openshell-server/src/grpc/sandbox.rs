@@ -26,6 +26,9 @@ use crate::persistence::{
 use crate::policy_store::PolicyStoreExt;
 #[cfg(test)]
 use futures::future;
+use kube::api::{Api, ApiResource, ListParams};
+use kube::core::gvk::GroupVersionKind;
+use kube::core::DynamicObject;
 use openshell_core::forward::{DIRECT_SSH_HEADER, validate_ssh_sandbox_id};
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::proto::datamodel::v1::ObjectMeta;
@@ -3876,6 +3879,96 @@ fn pty_dimensions(cols: u32, rows: u32) -> (u32, u32) {
     )
 }
 
+trait VsockExecStreamTrait: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T> VsockExecStreamTrait for T where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
+type VsockExecStream = Box<dyn VsockExecStreamTrait>;
+
+fn connect_vsock_exec_stream(guest_cid: u32, port: u32) -> Result<VsockExecStream, Status> {
+    let socket = socket2::Socket::new(socket2::Domain::VSOCK, socket2::Type::STREAM, None)
+        .map_err(|error| Status::internal(format!("create host vsock: {error}")))?;
+    socket
+        .connect(&socket2::SockAddr::vsock(guest_cid, port))
+        .map_err(|error| {
+            Status::unavailable(format!(
+                "connect host vsock CID {guest_cid} port {port}: {error}"
+            ))
+        })?;
+    let stream = std::os::unix::net::UnixStream::from(socket);
+    stream
+        .set_nonblocking(true)
+        .map_err(|error| Status::internal(format!("set host vsock nonblocking: {error}")))?;
+    let stream = tokio::net::UnixStream::from_std(stream)
+        .map_err(|error| Status::internal(format!("register host vsock with Tokio: {error}")))?;
+    Ok(Box::new(stream))
+}
+
+async fn vm_vsock_cid(sandbox: &Sandbox) -> Result<Option<u32>, Status> {
+    if sandbox
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.annotations.get("internal.openshell.ai/runtime-backend"))
+        .map(String::as_str)
+        != Some("VirtualMachine")
+    {
+        return Ok(None);
+    }
+    let sandbox_id = sandbox.object_id().to_string();
+    let config = kube::Config::incluster()
+        .map_err(|error| Status::internal(format!("create Kubernetes config: {error}")))?;
+    let client = kube::Client::try_from(config)
+        .map_err(|error| Status::internal(format!("create Kubernetes client: {error}")))?;
+    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk(
+        "kubevirt.io",
+        "v1",
+        "VirtualMachineInstance",
+    ));
+    let vmis = Api::<DynamicObject>::all_with(client, &resource);
+    let list = vmis
+        .list(&ListParams::default().labels(&format!(
+            "openshell.ai/boundary-pair={sandbox_id}"
+        )))
+        .await
+        .map_err(|error| Status::internal(format!("list VMIs: {error}")))?;
+    let cid = list
+        .items
+        .first()
+        .and_then(|vmi| vmi.data.pointer("/status/VSOCKCID"))
+        .and_then(|value| value.as_u64())
+        .map(|value| value as u32);
+    if cid.is_none() {
+        return Err(Status::unavailable(
+            "VM VSOCK CID is not available for this sandbox",
+        ));
+    }
+    Ok(cid)
+}
+
+async fn start_single_use_ssh_proxy_over_vsock(
+    guest_cid: u32,
+) -> Result<(u16, tokio::task::JoinHandle<()>), Status> {
+    let stream = connect_vsock_exec_stream(guest_cid, 22)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|error| Status::internal(format!("bind SSH VSOCK proxy: {error}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| Status::internal(format!("inspect SSH VSOCK proxy: {error}")))?
+        .port();
+    let task = tokio::spawn(async move {
+        let Ok((mut client_conn, _)) = listener.accept().await else {
+            warn!("SSH VSOCK proxy: failed to accept local connection");
+            return;
+        };
+        set_tcp_nodelay_best_effort(&client_conn);
+        let mut stream = stream;
+        let _ = tokio::io::copy_bidirectional(&mut client_conn, &mut stream).await;
+    });
+    Ok((port, task))
+}
+
 pub(super) async fn handle_exec_sandbox(
     state: &Arc<ServerState>,
     request: Request<ExecSandboxRequest>,
@@ -3919,6 +4012,47 @@ pub(super) async fn handle_exec_sandbox(
     }
 
     let sandbox = ready_for_exec(state, sandbox, completion.as_ref(), resolve).await?;
+
+    if let Some(guest_cid) = vm_vsock_cid(&sandbox).await? {
+        let command_str = build_remote_exec_command(&req)
+            .map_err(|e| Status::invalid_argument(format!("command construction failed: {e}")))?;
+        let stdin_payload = req.stdin.clone();
+        let execution_timeout = req
+            .execution_timeout
+            .as_ref()
+            .map(openshell_core::time::duration_to_std)
+            .transpose()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let request_tty = req.tty;
+        let (cols, rows) = pty_dimensions(req.cols, req.rows);
+        let sandbox_id = sandbox.object_id().to_string();
+        let channel_id = format!("vsock-{guest_cid}");
+        let no_login_shell = req.no_login_shell;
+        super::mutation_audit::record_exec_relay(&state.config.audit, &sandbox, &channel_id, &req);
+        let (tx, rx) = mpsc::channel::<Result<ExecSandboxEvent, Status>>(256);
+        tokio::spawn(async move {
+            if let Err(err) = stream_exec_over_vsock(
+                tx.clone(),
+                &sandbox_id,
+                &channel_id,
+                guest_cid,
+                &command_str,
+                stdin_payload,
+                execution_timeout,
+                request_tty,
+                no_login_shell,
+                cols,
+                rows,
+                completion.clone(),
+            )
+            .await
+            {
+                warn!(sandbox_id = %sandbox_id, error = %err, "ExecSandbox VSOCK failed");
+                let _ = tx.send(Err(err)).await;
+            }
+        });
+        return Ok(Response::new(ReceiverStream::new(rx)));
+    }
 
     // Open a relay channel through the supervisor session. Use a 15s
     // session-wait timeout, enough to cover a transient supervisor reconnect
@@ -5028,6 +5162,70 @@ async fn stream_exec_over_relay(
 
     let _ = tx.send(Ok(exec_exit_event(Some(exit_code)))).await;
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_exec_over_vsock(
+    tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
+    sandbox_id: &str,
+    channel_id: &str,
+    guest_cid: u32,
+    command: &str,
+    stdin_payload: Vec<u8>,
+    execution_timeout: Option<std::time::Duration>,
+    request_tty: bool,
+    no_login_shell: bool,
+    cols: u32,
+    rows: u32,
+    completion: Option<super::mutation_replay::Completion>,
+) -> Result<(), Status> {
+    let command_preview: String = command
+        .chars()
+        .take(120)
+        .flat_map(char::escape_default)
+        .collect();
+    info!(
+        sandbox_id = %sandbox_id,
+        channel_id = %channel_id,
+        command_len = command.len(),
+        stdin_len = stdin_payload.len(),
+        command_preview = %command_preview,
+        "ExecSandbox (vsock): command started"
+    );
+
+    let (local_proxy_port, proxy_task) = start_single_use_ssh_proxy_over_vsock(guest_cid)
+        .await
+        .map_err(|e| Status::internal(format!("failed to start VSOCK proxy: {e}")))?;
+
+    let exec = run_exec_with_russh(
+        local_proxy_port,
+        command,
+        stdin_payload,
+        request_tty,
+        no_login_shell,
+        (cols, rows),
+        tx.clone(),
+    );
+
+    let exec_result = wait_for_exec_terminal(exec, execution_timeout, completion).await;
+    if matches!(exec_result, Ok(None)) {
+        let _ = tx.send(Ok(exec_exit_event(None))).await;
+        finish_interactive_exec_proxy(proxy_task).await;
+        return Ok(());
+    }
+
+    let exit_code = match exec_result {
+        Ok(Some(code)) => code,
+        Ok(None) => unreachable!("timeout returned above"),
+        Err(status) => {
+            finish_interactive_exec_proxy(proxy_task).await;
+            return Err(status);
+        }
+    };
+
+    finish_interactive_exec_proxy(proxy_task).await;
+    let _ = tx.send(Ok(exec_exit_event(Some(exit_code)))).await;
     Ok(())
 }
 
