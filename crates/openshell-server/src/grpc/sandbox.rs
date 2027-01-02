@@ -5392,16 +5392,24 @@ async fn run_interactive_exec_with_russh(
         .await
         .map_err(|e| Status::internal(format!("failed to establish ssh transport: {e}")))?;
 
-    match client
+    let auth_result = client
         .authenticate_none("sandbox")
         .await
-        .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?
-    {
-        AuthResult::Success => {}
-        AuthResult::Failure { .. } => {
-            return Err(Status::permission_denied(
-                "ssh authentication rejected by sandbox",
-            ));
+        .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?;
+    if matches!(auth_result, AuthResult::Failure { .. }) {
+        let password = std::env::var("OPENSHELL_VM_SSH_PASSWORD")
+            .unwrap_or_else(|_| "sandbox".to_string());
+        match client
+            .authenticate_password("sandbox", &password)
+            .await
+            .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?
+        {
+            AuthResult::Success => {}
+            AuthResult::Failure { .. } => {
+                return Err(Status::permission_denied(
+                    "ssh authentication rejected by sandbox",
+                ));
+            }
         }
     }
 
@@ -5650,16 +5658,24 @@ async fn run_exec_with_russh(
         .await
         .map_err(|e| Status::internal(format!("failed to establish ssh transport: {e}")))?;
 
-    match client
+    let auth_result = client
         .authenticate_none("sandbox")
         .await
-        .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?
-    {
-        AuthResult::Success => {}
-        AuthResult::Failure { .. } => {
-            return Err(Status::permission_denied(
-                "ssh authentication rejected by sandbox",
-            ));
+        .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?;
+    if matches!(auth_result, AuthResult::Failure { .. }) {
+        let password = std::env::var("OPENSHELL_VM_SSH_PASSWORD")
+            .unwrap_or_else(|_| "sandbox".to_string());
+        match client
+            .authenticate_password("sandbox", &password)
+            .await
+            .map_err(|e| Status::internal(format!("failed to authenticate ssh session: {e}")))?
+        {
+            AuthResult::Success => {}
+            AuthResult::Failure { .. } => {
+                return Err(Status::permission_denied(
+                    "ssh authentication rejected by sandbox",
+                ));
+            }
         }
     }
 
