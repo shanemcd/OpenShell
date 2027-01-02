@@ -4520,6 +4520,12 @@ runtime_backend: &self.config.runtime_backend,
                 "workload NetworkPolicy has no resourceVersion".to_string(),
             )
         })?;
+        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+        if self.config.is_vm_backend() {
+            // The VM control address is the supervisor Pod IP, so the supervisor
+            // must be schedulable before the launch target is resolved.
+            release_bootstrap_gate(&pods, &names.supervisor_pod).await?;
+        }
         let target = self
             .resolve_generation_launch_target(
                 namespace,
@@ -4535,12 +4541,6 @@ runtime_backend: &self.config.runtime_backend,
             )
             .await?;
 
-        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-        if self.config.is_vm_backend() {
-            // The VM control address is the supervisor Pod IP, so the supervisor
-            // must be schedulable before the launch target is resolved.
-            release_bootstrap_gate(&pods, &names.supervisor_pod).await?;
-        }
         let admission_object = sandbox_api
             .api
             .get(cr_name)
