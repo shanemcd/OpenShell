@@ -3925,7 +3925,13 @@ async fn vm_vsock_cid(sandbox: &Sandbox) -> Result<Option<u32>, Status> {
         "v1",
         "VirtualMachineInstance",
     ));
-    let vmis = Api::<DynamicObject>::all_with(client, &resource);
+    let namespace = sandbox
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.annotations.get("openshell.ai/sandbox-workspace"))
+        .map(String::as_str)
+        .unwrap_or("default");
+    let vmis = Api::<DynamicObject>::namespaced_with(client, namespace, &resource);
     let list = vmis
         .list(&ListParams::default().labels(&format!(
             "openshell.ai/boundary-pair={sandbox_id}"
