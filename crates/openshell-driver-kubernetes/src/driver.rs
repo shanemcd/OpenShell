@@ -4384,31 +4384,44 @@ runtime_backend: &self.config.runtime_backend,
                 }
                 let service_ip: std::net::IpAddr = if self.config.is_vm_backend() {
                     let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-                    let pod = pods
-                        .list(&ListParams::default())
-                        .await
-                        .map_err(KubernetesDriverError::from_kube)?
-                        .items
-                        .into_iter()
-                        .find(|pod| pod.metadata.uid.as_deref() == Some(pod_uid))
-                        .ok_or_else(|| {
-                            KubernetesDriverError::Message(
-                                "supervisor Pod not found for VM control address".to_string(),
-                            )
-                        })?;
-                    pod.status
-                        .and_then(|status| status.pod_ip)
-                        .ok_or_else(|| {
-                            KubernetesDriverError::Message(
-                                "supervisor Pod has no IP for VM control address".to_string(),
-                            )
-                        })?
-                        .parse()
-                        .map_err(|error| {
-                            KubernetesDriverError::Message(format!(
-                                "invalid supervisor Pod IP: {error}"
-                            ))
-                        })?
+                    let pod_ip = tokio::time::timeout(Duration::from_secs(60), async {
+                        loop {
+                            let pods = match pods.list(&ListParams::default()).await {
+                                Ok(pods) => pods,
+                                Err(error) => {
+                                    return Err(KubernetesDriverError::from_kube(error));
+                                }
+                            };
+                            let pod = match pods
+                                .items
+                                .into_iter()
+                                .find(|pod| pod.metadata.uid.as_deref() == Some(pod_uid))
+                            {
+                                Some(pod) => pod,
+                                None => {
+                                    return Err(KubernetesDriverError::Message(
+                                        "supervisor Pod not found for VM control address".to_string(),
+                                    ));
+                                }
+                            };
+                            if let Some(ip) = pod.status.and_then(|status| status.pod_ip) {
+                                return Ok(ip);
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    })
+                    .await
+                    .map_err(|_| {
+                        KubernetesDriverError::Message(
+                            "timed out waiting for supervisor Pod IP".to_string(),
+                        )
+                    })?
+                    .map_err(|error| error)?;
+                    pod_ip.parse().map_err(|error| {
+                        KubernetesDriverError::Message(format!(
+                            "invalid supervisor Pod IP: {error}"
+                        ))
+                    })?
                 } else {
                     service
                         .spec
