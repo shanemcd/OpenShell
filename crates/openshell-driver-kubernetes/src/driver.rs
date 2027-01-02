@@ -3109,7 +3109,11 @@ runtime_backend: &self.config.runtime_backend,
             ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.to_string(),
             log_level.clone(),
         );
-        let control_connection = KubernetesControlConnection::RuntimeInitiated;
+        let control_connection = if self.config.is_vm_backend() {
+            KubernetesControlConnection::SupervisorInitiated
+        } else {
+            KubernetesControlConnection::RuntimeInitiated
+        };
         annotations.insert(
             ANNOTATION_SANDBOX_RUNTIME_CONTROL_CONNECTION.to_string(),
             control_connection.as_str().to_string(),
@@ -4382,7 +4386,9 @@ runtime_backend: &self.config.runtime_backend,
                         connection.as_str()
                     )));
                 }
-                let service_ip: std::net::IpAddr = if self.config.is_vm_backend() {
+                let service_ip: std::net::IpAddr = if self.config.is_vm_backend()
+                    && *connection == KubernetesControlConnection::RuntimeInitiated
+                {
                     let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
                     let pod_ip = tokio::time::timeout(Duration::from_secs(60), async {
                         loop {
@@ -5369,7 +5375,11 @@ runtime_backend: &self.config.runtime_backend,
             ));
         }
 
-        let control_connection = KubernetesControlConnection::RuntimeInitiated;
+        let control_connection = if self.config.is_vm_backend() {
+            KubernetesControlConnection::SupervisorInitiated
+        } else {
+            KubernetesControlConnection::RuntimeInitiated
+        };
         let placement = self.new_generation_placement();
         let affinity = self.node_supervisor_affinity().await?;
         let names = SandboxRuntimeNames::for_generation(sandbox_id, generation.as_str());
