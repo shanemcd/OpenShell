@@ -4382,21 +4382,50 @@ runtime_backend: &self.config.runtime_backend,
                         connection.as_str()
                     )));
                 }
-                let service_ip: std::net::IpAddr = service
-                    .spec
-                    .and_then(|spec| spec.cluster_ip)
-                    .filter(|ip| ip != "None")
-                    .ok_or_else(|| {
-                        KubernetesDriverError::Message(
-                            "boundary Service has no ClusterIP".to_string(),
-                        )
-                    })?
-                    .parse()
-                    .map_err(|error| {
-                        KubernetesDriverError::Message(format!(
-                            "invalid boundary Service ClusterIP: {error}"
-                        ))
-                    })?;
+                let service_ip: std::net::IpAddr = if self.config.is_vm_backend() {
+                    let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+                    let pod = pods
+                        .list(&ListParams::default())
+                        .await
+                        .map_err(KubernetesDriverError::from_kube)?
+                        .items
+                        .into_iter()
+                        .find(|pod| pod.metadata.uid.as_deref() == Some(pod_uid))
+                        .ok_or_else(|| {
+                            KubernetesDriverError::Message(
+                                "supervisor Pod not found for VM control address".to_string(),
+                            )
+                        })?;
+                    pod.status
+                        .and_then(|status| status.pod_ip)
+                        .ok_or_else(|| {
+                            KubernetesDriverError::Message(
+                                "supervisor Pod has no IP for VM control address".to_string(),
+                            )
+                        })?
+                        .parse()
+                        .map_err(|error| {
+                            KubernetesDriverError::Message(format!(
+                                "invalid supervisor Pod IP: {error}"
+                            ))
+                        })?
+                } else {
+                    service
+                        .spec
+                        .and_then(|spec| spec.cluster_ip)
+                        .filter(|ip| ip != "None")
+                        .ok_or_else(|| {
+                            KubernetesDriverError::Message(
+                                "boundary Service has no ClusterIP".to_string(),
+                            )
+                        })?
+                        .parse()
+                        .map_err(|error| {
+                            KubernetesDriverError::Message(format!(
+                                "invalid boundary Service ClusterIP: {error}"
+                            ))
+                        })?
+                };
                 let control_policy = match connection {
                     KubernetesControlConnection::SupervisorInitiated => None,
                     KubernetesControlConnection::RuntimeInitiated => Some(
